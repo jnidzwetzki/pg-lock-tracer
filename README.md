@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="pg-lock-tracer logo" width="300">
+</p>
+
 # Lock tracing tools for PostgreSQL
 [![Build Status](https://github.com/jnidzwetzki/pg-lock-tracer/actions/workflows/tests.yml/badge.svg)](https://github.com/jnidzwetzki/pg-lock-tracer/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/pg-lock-tracer?color=green)](https://pypi.org/project/pg-lock-tracer/)
