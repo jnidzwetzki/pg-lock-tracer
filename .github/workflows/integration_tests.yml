@@ -11,16 +11,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        psql_version: ['14.20', '15.15', '16.11', '17.7', '18.1']
+        psql_version: ['15.15', '16.11', '17.7', '18.1', '19.0']
         python_version: ['3.11', '3.12', '3.13', '3.14']
         build_type: ['debug']
         # Optimized builds (like production builds), where functions are inlined
         include:
-          - {psql_version: '14.20', python_version: '3.13', build_type: 'release'}
           - {psql_version: '15.15', python_version: '3.13', build_type: 'release'}
           - {psql_version: '16.11', python_version: '3.13', build_type: 'release'}
           - {psql_version: '17.7', python_version: '3.13', build_type: 'release'}
           - {psql_version: '18.1', python_version: '3.13', build_type: 'release'}
+          - {psql_version: '19.0', python_version: '3.13', build_type: 'release'}
 
     name: PostgreSQL ${{ matrix.psql_version }} (${{ matrix.build_type }}) and Python ${{ matrix.python_version }} integration test
     runs-on: ubuntu-24.04
@@ -134,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        psql_version: ['14', '15', '16', '17', '18']
+        psql_version: ['15', '16', '17', '18', '19']
 
     name: PostgreSQL ${{ matrix.psql_version }} (PGDG package) integration test
     runs-on: ubuntu-24.04

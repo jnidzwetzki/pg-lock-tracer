@@ -15,7 +15,7 @@ Key components:
 - `pg_spinlock_delay_tracer`: spinlock delay tracer
 - `animate_lock_graph`: render animated lock graphs from `pg_lock_tracer` tracer output
 
-__Note:__ These tools rely on [eBPF](https://ebpf.io/) (_Extended Berkeley Packet Filter_) technology. At the moment, PostgreSQL 14, 15, 16, 17, and 18 are supported (see additional information below).
+__Note:__ These tools rely on [eBPF](https://ebpf.io/) (_Extended Berkeley Packet Filter_) technology. At the moment, PostgreSQL 15, 16, 17, 18, and 19 are supported (see additional information below).
 
 
 ## ⚡ Quickstart
@@ -972,7 +972,7 @@ ruff format src tests
 ```
 
 ## PostgreSQL Build
-The software is tested with PostgreSQL versions 14, 15, 16, 17, and 18. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
+The software is tested with PostgreSQL versions 15, 16, 17, 18, and 19. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
 
 It is recommended to compile PostgreSQL with the following CFLAGS: `CFLAGS="-ggdb -Og -g3 -fno-omit-frame-pointer"`. 
 
