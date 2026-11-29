@@ -34,6 +34,7 @@ Key components:
 
 ## Contents
 
+- [Comparison with Built-in PostgreSQL Tools](#comparison-with-built-in-postgresql-tools)
 - [Quickstart](#quickstart)
 - [pg_lock_tracer](#pg_lock_tracer)
 - [pg_lw_lock_tracer](#pg_lw_lock_tracer)
@@ -41,6 +42,16 @@ Key components:
 - [pg_spinlock_delay_tracer](#pg_spinlock_delay_tracer)
 - [Additional Information](#additional-information)
 - [License](#license)
+
+## Comparison with Built-in PostgreSQL Tools
+
+PostgreSQL includes several lock-related tools, but none of them offer a continuous, timestamped trace.
+
+- **`pg_locks`** — a snapshot of locks currently held or waited for, but it does not track the history of acquisitions, releases, or their durations.
+- **`pg_stat_activity.wait_event` / `wait_event_type`** — shows what a backend is currently waiting on (such as `Lock`, `LWLock`, or `BufferPin`), but this is also just a snapshot.
+- **`log_lock_waits` + `deadlock_timeout`** record heavy-lock waits that go over a set threshold, but they do not cover LWLocks, row locks, or spinlock delays.
+
+`pg-lock-tracer` fills this gap by providing a continuous, nanosecond-timestamped event stream with statistics and stack traces for heavy locks, LWLocks, row locks, and spinlock delays, all without changing the running server.
 
 ## Quickstart
 1. Install the pg-lock-tracer tools:
