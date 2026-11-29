@@ -24,17 +24,21 @@ typedef struct SpinDelayEvent_t {
 
 BPF_PERF_OUTPUT(lockevents);
 
-int spin_delay(struct pt_regs *ctx) {
+/*
+ * PostgreSQL: perform_spin_delay
+ * Parameter 1: SpinDelayStatus *status
+ */
+static void handle_spin_delay(struct pt_regs *ctx, void *status_param) {
   SpinDelayEvent event = {};
   SpinDelayStatus status = {};
-  SpinDelayStatus *status_ptr = (SpinDelayStatus *)PT_REGS_PARM1(ctx);
+  SpinDelayStatus *status_ptr = (SpinDelayStatus *)status_param;
 
   event.pid = bpf_get_current_pid_tgid();
   event.timestamp = bpf_ktime_get_ns();
 
   if (!status_ptr) {
     lockevents.perf_submit(ctx, &event, sizeof(SpinDelayEvent));
-    return 0;
+    return;
   }
 
   bpf_probe_read_user(&status, sizeof(status), status_ptr);
@@ -53,5 +57,17 @@ int spin_delay(struct pt_regs *ctx) {
   }
 
   lockevents.perf_submit(ctx, &event, sizeof(SpinDelayEvent));
+}
+
+int spin_delay(struct pt_regs *ctx) {
+  handle_spin_delay(ctx, (void *)PT_REGS_PARM1(ctx));
   return 0;
 }
+
+/*
+ * ====================================
+ * Call site probes
+ * ====================================
+ */
+
+__SITE_PROBES__

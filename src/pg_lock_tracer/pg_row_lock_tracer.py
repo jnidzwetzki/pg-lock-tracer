@@ -270,14 +270,14 @@ class PGRowLockTracer:
         BPFHelper.register_ebpf_probe(
             self.args.path,
             self.bpf_instance,
-            "^heapam_tuple_lock$",
+            BPFHelper.symbol_regex("heapam_tuple_lock"),
             "heapam_tuple_lock",
             self.args.verbose,
         )
         BPFHelper.register_ebpf_probe(
             self.args.path,
             self.bpf_instance,
-            "^heapam_tuple_lock$",
+            BPFHelper.symbol_regex("heapam_tuple_lock"),
             "heapam_tuple_lock_end",
             self.args.verbose,
             False,

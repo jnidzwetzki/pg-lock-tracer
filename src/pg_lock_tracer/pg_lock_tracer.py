@@ -15,15 +15,14 @@ import os
 import sys
 from abc import ABC, abstractmethod
 from enum import IntEnum, auto, unique
-from typing import NamedTuple
 
 from bcc import BPF
 from prettytable import PrettyTable
 
 from pg_lock_tracer import __version__
-from pg_lock_tracer.dwarf_sites import DwarfSiteResolver, find_debug_info, render_sites
 from pg_lock_tracer.helper import BPFHelper, PostgreSQLLockHelper
 from pg_lock_tracer.oid_resolver import OIDResolver
+from pg_lock_tracer.probes import Probe, ProbeSites
 
 EXAMPLES = """
 
@@ -71,27 +70,6 @@ class TraceEvents(IntEnum):
     LOCK = auto()
     INVALIDATION = auto()
     ERROR = auto()
-
-
-class Probe(NamedTuple):
-    """
-    A probe for a PostgreSQL function. Entry probes are implemented in the BPF
-    program as a handler (handle_*) that receives the function parameters
-    listed in args as (DWARF parameter name, C type) and a wrapper (bpf_*) that
-    reads them according to the calling convention. The source_file is used to
-    find the inlined call sites of the function in the DWARF debug information.
-    """
-
-    trace_event: TraceEvents
-    function: str
-    bpf_fn: str
-    on_enter: bool = True
-    source_file: str | None = None
-    args: tuple[tuple[str, str], ...] = ()
-
-    @property
-    def handler(self):
-        return "handle_" + self.bpf_fn.removeprefix("bpf_")
 
 
 OID_AND_LOCKMODE = (("relid", "u32"), ("lockmode", "int"))
@@ -733,16 +711,13 @@ class PGLockTraceOutputJSON(PGLockTraceOutput):
             output["stacktrace"] = stacktrace
 
 
-def _plural(count, singular, plural):
-    return singular if count == 1 else plural
-
-
 class PGLockTracer:
     def __init__(self, prog_args):
         self.bpf_instance = None
         self.bpf_stacks = None
         self.output_file = None
         self.output_class = None
+        self.probe_sites = None
         self.args = prog_args
 
         # A map of OID resolvers. One resolver per PID is needed
@@ -815,7 +790,8 @@ class PGLockTracer:
         defines = PGLockTracer.generate_c_defines(
             self.args.stacktrace, self.args.verbose
         )
-        site_probes = self.resolve_call_sites()
+        self.probe_sites = ProbeSites(self.args.path, self.args.verbose)
+        site_probes = self.probe_sites.resolve(self.active_probes())
         bpf_program = BPFHelper.read_bpf_program("pg_lock_tracer.c")
         bpf_program_final = bpf_program.replace("__DEFINES__", defines).replace(
             "__SITE_PROBES__", site_probes
@@ -876,215 +852,11 @@ class PGLockTracer:
             if self.args.trace is None or probe.trace_event.name in self.args.trace
         ]
 
-    def resolve_symbols(self):
-        """
-        Resolve the symbols of the probed functions. Returns a map of the
-        function names to the addresses of their symbols and collects the
-        functions without symbol (completely inlined functions).
-        """
-        self.functions_without_symbol = set()
-        symbols = {}
-
-        for probe in self.active_probes():
-            if probe.function in symbols:
-                continue
-
-            symbols[probe.function] = {
-                address
-                for _, address in BPF.get_user_functions_and_addresses(
-                    self.args.path, f"^{probe.function}$"
-                )
-            }
-
-            if not symbols[probe.function] and not self.functions_without_symbol:
-                print(
-                    f"===> Function {probe.function} not found in the binary "
-                    "(probably inlined), falling back to the DWARF debug "
-                    "information, this may take a while"
-                )
-
-            if not symbols[probe.function]:
-                self.functions_without_symbol.add(probe.function)
-
-        # An inlined copy has no return, return probes need the symbol
-        for probe in self.active_probes():
-            if not probe.on_enter and probe.function in self.functions_without_symbol:
-                print(
-                    f"===> Warning: function {probe.function} is completely "
-                    f"inlined, the return of the function ({probe.bpf_fn}) "
-                    "cannot be traced"
-                )
-
-        return symbols
-
-    def resolve_call_sites(self):
-        """
-        Find the call sites of the probed functions that are not covered by a
-        probe on the function symbol (e.g., inlined copies of the function) in
-        the DWARF debug information. Returns the BPF code of the probes for
-        these call sites.
-        """
-        sites = []
-        entry_probes = [probe for probe in self.active_probes() if probe.on_enter]
-
-        # Resolve the symbols first, this is fast
-        symbols = self.resolve_symbols()
-
-        debug_info = find_debug_info(self.args.path)
-
-        if debug_info is None:
-            print(
-                f"===> No debug information found for {self.args.path}, "
-                "calls of inlined functions are not traced"
-            )
-        else:
-            if not self.functions_without_symbol:
-                print(
-                    "===> Searching the DWARF debug information for inlined "
-                    "copies of the probed functions, this may take a while"
-                )
-            resolver = DwarfSiteResolver(debug_info)
-
-        for probe in entry_probes:
-            symbol_addresses = symbols[probe.function]
-
-            probe_sites = []
-            if debug_info is not None:
-                probe_sites = [
-                    site
-                    for site in resolver.find_sites(
-                        probe.function, probe.source_file, probe.args
-                    )
-                    if site.address not in symbol_addresses
-                ]
-
-            if not symbol_addresses and not probe_sites:
-                if debug_info is None:
-                    raise ValueError(
-                        f"Unable to locate function {probe.function} in "
-                        f"{self.args.path}. The function is probably inlined, "
-                        "install the debug symbols of PostgreSQL (e.g., "
-                        "postgresql-NN-dbgsym) or use a build with debug "
-                        "information (-g)"
-                    )
-                raise ValueError(
-                    f"Unable to locate function {probe.function} in "
-                    f"{self.args.path} or its debug information"
-                )
-
-            if self.args.verbose:
-                PGLockTracer.print_probe_details(
-                    probe, symbol_addresses, probe_sites, debug_info is not None
-                )
-            elif probe_sites:
-                PGLockTracer.print_call_sites(probe, symbol_addresses, probe_sites)
-
-            sites.extend((site, probe.handler) for site in probe_sites)
-
-        site_probes, self.site_probes = render_sites(sites)
-        return site_probes
-
-    @staticmethod
-    def print_call_sites(probe, symbol_addresses, sites):
-        """
-        Print a summary of how a function is probed, e.g., 'GrantLock: probed
-        on its symbol and at 5 inlined copies'
-        """
-        unavailable = {}
-        for site in sites:
-            for arg in site.unavailable_args:
-                unavailable[arg] = unavailable.get(arg, 0) + 1
-
-        # Copies are inlined copies or clones (e.g., GrantLock.isra.0)
-        inlined = "inlined " if all(site.kind == "inlined" for site in sites) else ""
-        copies = f"{len(sites)} {inlined}{_plural(len(sites), 'copy', 'copies')}"
-
-        if symbol_addresses:
-            summary = f"===> {probe.function}: probed on its symbol and at {copies}"
-        else:
-            summary = f"===> {probe.function}: no symbol, probed at {copies}"
-
-        if unavailable:
-            details = ", ".join(
-                f"{arg} unknown at {count} {_plural(count, 'copy', 'copies')}"
-                for arg, count in unavailable.items()
-            )
-            summary += f" ({details})"
-
-        print(summary)
-
-    @staticmethod
-    def print_probe_details(probe, symbol_addresses, sites, debug_info):
-        """
-        Print how a function is probed: on its symbol and/or at the call sites
-        of its copies, and where the parameters are read from
-        """
-        print(f"{probe.function} ({probe.source_file}):")
-
-        if symbol_addresses:
-            addresses = ", ".join(
-                f"{address:#x}" for address in sorted(symbol_addresses)
-            )
-            print(
-                f"  probe on the symbol at {addresses} "
-                "(parameters from the calling convention)"
-            )
-        else:
-            print("  no symbol, the function is completely inlined")
-
-        for site in sites:
-            if site.kind == "inlined":
-                copy = (
-                    f"inlined copy in {site.caller}" if site.caller else "inlined copy"
-                )
-                if site.via:
-                    copy += f" (via {', '.join(site.via)})"
-            else:
-                copy = "copy"
-
-            details = ", ".join(
-                f"{name} from {location.describe(site.caller)}"
-                for name, _, location in site.args
-            )
-            details = f": {details}" if details else ""
-            print(f"  probe on the {copy} at {site.address:#x}{details}")
-
-        if not sites:
-            if debug_info:
-                print("  no inlined copies")
-            else:
-                print("  inlined copies unknown (no debug information)")
-
     def attach_probes(self):
         """
         Attach BPF probes
         """
-        # Two file descriptors per probe (BPF program and perf event), plus
-        # the descriptors used otherwise
-        probes = len(self.active_probes()) + len(self.site_probes)
-        BPFHelper.raise_open_files_limit(2 * probes + 256)
-
-        for probe in self.active_probes():
-            # Functions without symbol are probed at their call sites only, a
-            # return probe is not possible (see resolve_call_sites)
-            if probe.function in self.functions_without_symbol:
-                continue
-
-            BPFHelper.register_ebpf_probe(
-                self.args.path,
-                self.bpf_instance,
-                f"^{probe.function}$",
-                probe.bpf_fn,
-                self.args.verbose,
-                probe.on_enter,
-            )
-
-        for fn_name, address in self.site_probes:
-            self.bpf_instance.attach_uprobe(
-                name=self.args.path, addr=address, fn_name=fn_name
-            )
-            if self.args.verbose:
-                print(f"Attaching {fn_name} at address {address:#x}")
+        self.probe_sites.attach(self.bpf_instance, self.active_probes())
 
     def run(self):
         """

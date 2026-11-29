@@ -3,6 +3,7 @@ Helper classes
 """
 
 import os
+import re
 import resource
 from pathlib import Path
 from typing import ClassVar
@@ -167,6 +168,17 @@ class BPFHelper:
 
         new_soft = required if hard == resource.RLIM_INFINITY else hard
         resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+
+    @staticmethod
+    def symbol_regex(function):
+        """
+        The regex that matches the symbol of a function. With link time
+        optimization, GCC renames static functions to <function>.lto_priv.<n>,
+        their parameters are unchanged. Other copies are not matched: the
+        parameters of .isra and .constprop clones differ, and .part and .cold
+        copies are not the entry of the function.
+        """
+        return rf"^{re.escape(function)}(\.lto_priv\.\d+)?$"
 
     @staticmethod
     def register_ebpf_probe(

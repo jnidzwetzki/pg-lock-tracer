@@ -11,6 +11,7 @@ from bcc import BPF
 
 from pg_lock_tracer import __version__
 from pg_lock_tracer.helper import BPFHelper
+from pg_lock_tracer.probes import Probe, ProbeSites
 
 EXAMPLES = """examples:
 # Trace spin delays of the given PostgreSQL binary
@@ -25,6 +26,19 @@ pg_spinlock_delay_tracer -p 1234 -p 5678 -x /home/jan/postgresql-sandbox/bin/REL
 # Trace spin delays of the PID 1234 and be verbose
 pg_spinlock_delay_tracer -p 1234 -x /home/jan/postgresql-sandbox/bin/REL_14_9_DEBUG/bin/postgres -v
 """
+
+# With link time optimization, the beginning of perform_spin_delay (counting
+# the spins) is inlined into the callers (e.g., s_lock), which are probed via
+# the DWARF debug information
+PROBES = [
+    Probe(
+        None,
+        "perform_spin_delay",
+        "spin_delay",
+        source_file="s_lock.c",
+        args=(("status", "void *"),),
+    ),
+]
 
 parser = argparse.ArgumentParser(
     description="",
@@ -68,6 +82,7 @@ class PGSpinDelayTracer:
     def __init__(self, prog_args):
         self.bpf_instance = None
         self.args = prog_args
+        self.probe_sites = ProbeSites(self.args.path, self.args.verbose)
 
         # Belong the processes to the binary?
         BPFHelper.check_pid_exe(self.args.pids, self.args.path)
@@ -98,7 +113,9 @@ class PGSpinDelayTracer:
         """
         Init the PostgreSQL spin delay tracer
         """
+        site_probes = self.probe_sites.resolve(PROBES)
         bpf_program = BPFHelper.read_bpf_program("pg_spinlock_delay_tracer.c")
+        bpf_program = bpf_program.replace("__SITE_PROBES__", site_probes)
 
         if self.args.verbose:
             print(bpf_program)
@@ -122,13 +139,7 @@ class PGSpinDelayTracer:
         """
         Attach BPF probes
         """
-        BPFHelper.register_ebpf_probe(
-            self.args.path,
-            self.bpf_instance,
-            "^perform_spin_delay$",
-            "spin_delay",
-            self.args.verbose,
-        )
+        self.probe_sites.attach(self.bpf_instance, PROBES)
 
     def run(self):
         """

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 
+import re
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 from pg_lock_tracer.dwarf_sites import ArgLocation, Site
-from pg_lock_tracer.pg_lock_tracer import PGLockTracer, Probe, TraceEvents
+from pg_lock_tracer.pg_lock_tracer import TraceEvents
+from pg_lock_tracer.probes import Probe, ProbeSites
 
 PROBES = [
     Probe(
@@ -32,20 +33,26 @@ def site(address, kind="inlined"):
 
 
 class CallSiteTests(unittest.TestCase):
-    def resolve(self, symbols, sites, debug_info=True):
+    def resolve(self, symbols, sites, debug_info=True, part_symbols=()):
         """
         Resolve the call sites of the probes with the given symbol addresses
-        and DWARF call sites
+        (of GrantLock and of its partial copies GrantLock.part.N) and DWARF
+        call sites
         """
-        tracer = PGLockTracer.__new__(PGLockTracer)
-        tracer.args = SimpleNamespace(path="/bin/postgres", trace=None, verbose=False)
+        tracer = ProbeSites("/bin/postgres", verbose=False)
 
         resolver = mock.Mock()
         resolver.find_sites.return_value = sites
 
-        module = "pg_lock_tracer.pg_lock_tracer"
+        def symbol_addresses(_path, regex):
+            if re.match(regex, "GrantLock"):
+                return [(b"GrantLock", address) for address in symbols]
+            if re.match(regex, "GrantLock.part.0"):
+                return [(b"GrantLock.part.0", address) for address in part_symbols]
+            return []
+
+        module = "pg_lock_tracer.probes"
         with (
-            mock.patch(f"{module}.PROBES", PROBES),
             mock.patch(
                 f"{module}.find_debug_info",
                 return_value=object() if debug_info else None,
@@ -53,11 +60,11 @@ class CallSiteTests(unittest.TestCase):
             mock.patch(f"{module}.DwarfSiteResolver", return_value=resolver),
             mock.patch(
                 f"{module}.BPF.get_user_functions_and_addresses",
-                return_value=[(b"GrantLock", address) for address in symbols],
+                side_effect=symbol_addresses,
             ),
             mock.patch("builtins.print") as output,
         ):
-            code = tracer.resolve_call_sites()
+            code = tracer.resolve(PROBES)
 
         tracer.printed = [call.args[0] for call in output.call_args_list]
         return tracer, code
@@ -117,6 +124,19 @@ class CallSiteTests(unittest.TestCase):
             tracer.printed[1],
         )
 
+    def test_partial_copies(self):
+        """
+        The rest of a partially inlined function (GrantLock.part.0) is not
+        probed, the call is reported by the inlined copy already
+        """
+        tracer, _ = self.resolve(
+            [0x100],
+            [site(0x200), site(0x300, kind="out_of_line")],
+            part_symbols=[0x300],
+        )
+
+        self.assertListEqual([("site_GrantLock_200", 0x200)], tracer.site_probes)
+
     def test_no_symbol_and_no_debug_info(self):
         """
         A function without symbol and debug information cannot be traced
@@ -133,18 +153,16 @@ class CallSiteTests(unittest.TestCase):
         their return probes are not attached
         """
         tracer, _ = self.resolve([], [site(0x200)])
-        tracer.bpf_instance = mock.Mock()
+        bpf_instance = mock.Mock()
 
-        module = "pg_lock_tracer.pg_lock_tracer"
-        with (
-            mock.patch(f"{module}.PROBES", PROBES),
-            mock.patch(f"{module}.BPFHelper.register_ebpf_probe") as register,
-        ):
-            tracer.attach_probes()
+        with mock.patch(
+            "pg_lock_tracer.probes.BPFHelper.register_ebpf_probe"
+        ) as register:
+            tracer.attach(bpf_instance, PROBES)
 
         # Neither the entry nor the return probe is attached to the symbol
         register.assert_not_called()
-        tracer.bpf_instance.attach_uprobe.assert_called_once_with(
+        bpf_instance.attach_uprobe.assert_called_once_with(
             name="/bin/postgres", addr=0x200, fn_name="site_GrantLock_200"
         )
 
@@ -165,7 +183,7 @@ class CallSiteTests(unittest.TestCase):
         )
 
         with mock.patch("builtins.print") as output:
-            PGLockTracer.print_probe_details(PROBES[0], {0x100}, [inlined], True)
+            ProbeSites.print_probe_details(PROBES[0], {0x100}, [inlined], True)
 
         self.assertListEqual(
             [
@@ -179,7 +197,7 @@ class CallSiteTests(unittest.TestCase):
         )
 
         with mock.patch("builtins.print") as output:
-            PGLockTracer.print_probe_details(PROBES[0], {0x100}, [], False)
+            ProbeSites.print_probe_details(PROBES[0], {0x100}, [], False)
 
         self.assertEqual(
             "  inlined copies unknown (no debug information)",
@@ -211,5 +229,5 @@ class CallSiteTests(unittest.TestCase):
             ),
         ):
             with mock.patch("builtins.print") as output:
-                PGLockTracer.print_call_sites(PROBES[0], symbols, sites)
+                ProbeSites.print_call_sites(PROBES[0], symbols, sites)
             output.assert_called_once_with(summary)

@@ -29,8 +29,16 @@ information in three steps:
      DW_OP_breg7 16                     value in memory at %rsp + 16
      DW_OP_breg3 -8; DW_OP_stack_value  value is %rbx - 8
      DW_OP_lit7; DW_OP_stack_value      constant value 7
+     DW_OP_fbreg -80; DW_OP_stack_value value is the frame base - 80 (e.g.,
+                                        a pointer to a local variable of the
+                                        function that contains the copy)
      DW_OP_entry_value(DW_OP_reg4);     value of %rsi at the entry of the
        DW_OP_stack_value                function that contains the copy
+
+   The frame base of DW_OP_fbreg is usually the canonical frame address
+   (CFA, DW_OP_call_frame_cfa), which is a register + offset (e.g., %rbp +
+   16) at each address. It is read from the call frame information
+   (.eh_frame) of the binary.
 
    All other locations (or parameters that are optimized out) are
    reported as unavailable.
@@ -91,11 +99,13 @@ The packages of the Linux distributions need two extensions:
 Only x86_64 is supported.
 """
 
+import bisect
 import os
 import platform
 from dataclasses import dataclass
 from pathlib import Path
 
+from elftools.dwarf.callframe import FDE
 from elftools.dwarf.dwarf_expr import DWARFExprParser
 from elftools.dwarf.locationlists import (
     BaseAddressEntry,
@@ -304,8 +314,14 @@ class DwarfSiteResolver:
     Resolve the call sites of functions in the DWARF debug information
     """
 
-    def __init__(self, elf):
+    def __init__(self, elf, binary=None):
+        """
+        elf is the ELF file with the debug information, binary the path of
+        the binary (if the debug information is a separate file), which
+        contains the call frame information.
+        """
         self.dwarf = elf.get_dwarf_info()
+        self.binary = binary
         self.location_parser = LocationParser(self.dwarf.location_lists())
         self.expr_parser = DWARFExprParser(self.dwarf.structs)
 
@@ -320,6 +336,11 @@ class DwarfSiteResolver:
 
         # Map: compile unit offset -> {function name -> DIEs}
         self._functions_by_cu = {}
+
+        # The FDEs of the call frame information as sorted lists of their
+        # start addresses and of (start, end, FDE), read on first use
+        self._fde_starts = None
+        self._fdes = None
 
     def find_sites(self, function, source_file, args):
         """
@@ -521,8 +542,97 @@ class DwarfSiteResolver:
 
         operations = _operations(self.expr_parser.parse_expr(expression))
         return location_from_operations(
-            operations, lambda: _function_entry(self, cu, site_die)
+            operations,
+            lambda: _function_entry(self, cu, site_die),
+            lambda: self._frame_base(site_die, address),
         )
+
+    def _frame_base(self, die, address):
+        """
+        The frame base of the concrete function that contains the DIE at
+        the address as (register, offset), or None if it is unknown
+        """
+        function = _containing_function(die)
+        if function is None or "DW_AT_frame_base" not in function.attributes:
+            return None
+
+        attribute = function.attributes["DW_AT_frame_base"]
+        if attribute.form != "DW_FORM_exprloc":
+            return None
+
+        operations = _operations(self.expr_parser.parse_expr(attribute.value))
+        if len(operations) != 1:
+            return None
+
+        name, args = operations[0]
+        if name == "DW_OP_call_frame_cfa":
+            return self.canonical_frame_address(address)
+
+        register = _register_name(name, args, "DW_OP_breg")
+        if register:
+            return register, args[-1]
+
+        return None
+
+    def canonical_frame_address(self, address):
+        """
+        The canonical frame address (CFA) at the address as (register,
+        offset), from the call frame information of the binary
+        """
+        if self._fdes is None:
+            self._read_call_frame_information()
+
+        index = bisect.bisect_right(self._fde_starts, address) - 1
+        if index < 0:
+            return None
+
+        start, end, fde = self._fdes[index]
+        if not start <= address < end:
+            return None
+
+        rule = None
+        for row in fde.get_decoded().table:
+            if row["pc"] > address:
+                break
+            rule = row.get("cfa")
+
+        if rule is None or rule.expr is not None or rule.reg is None:
+            return None
+        if rule.reg >= len(X86_64_REGISTERS):
+            return None
+
+        return X86_64_REGISTERS[rule.reg], rule.offset
+
+    def _read_call_frame_information(self):
+        """
+        Read the FDEs of the call frame information. The separate debug
+        file contains no .eh_frame data, it is read from the binary. This
+        takes a few seconds for a PostgreSQL binary, so it is only done if a
+        location refers to the frame base.
+        """
+        dwarf = self.dwarf
+        if self.binary is not None:
+            dwarf = ELFFile(open(self.binary, "rb")).get_dwarf_info()  # noqa: SIM115
+
+        entries = []
+        if dwarf.has_EH_CFI():
+            entries = dwarf.EH_CFI_entries()
+        elif dwarf.has_CFI():
+            entries = dwarf.CFI_entries()
+
+        self._fdes = sorted(
+            (
+                (
+                    entry["initial_location"],
+                    entry["initial_location"] + entry["address_range"],
+                    entry,
+                )
+                for entry in entries
+                if isinstance(entry, FDE)
+            ),
+            key=lambda fde: fde[0],
+        )
+        self._fde_starts = [fde[0] for fde in self._fdes]
 
     def _location_list_expression(self, cu, location_list, address):
         """
@@ -632,12 +742,14 @@ CONSTANT_OPERATIONS = {
 }
 
 
-def location_from_operations(operations, function_entry):
+def location_from_operations(operations, function_entry, frame_base=None):
     """
     Translate a DWARF location expression, given as a list of
     (operation name, arguments), into an ArgLocation. function_entry is a
     callable returning the entry address of the function that contains the
-    call site (needed for DW_OP_entry_value).
+    call site (needed for DW_OP_entry_value), frame_base a callable
+    returning the frame base at the call site as (register, offset) or None
+    (needed for DW_OP_fbreg).
     """
     ops = list(operations)
 
@@ -661,6 +773,14 @@ def location_from_operations(operations, function_entry):
     if register:
         kind = "address" if stack_value else "memory"
         return ArgLocation(kind, register=register, offset=args[-1])
+
+    # Frame base + offset (e.g., a local variable of the containing function)
+    if name == "DW_OP_fbreg" and frame_base is not None:
+        base = frame_base()
+        if base is not None:
+            register, offset = base
+            kind = "address" if stack_value else "memory"
+            return ArgLocation(kind, register=register, offset=offset + args[0])
 
     # Constants
     if stack_value and name.startswith("DW_OP_lit") and name[9:].isdigit():

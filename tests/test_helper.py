@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import re
 import unittest
 from unittest import mock
 
@@ -159,3 +160,23 @@ class UNITTests(unittest.TestCase):
         ):
             BPFHelper.raise_open_files_limit(2000)
         setrlimit.assert_not_called()
+
+    def test_symbol_regex(self):
+        """
+        The symbol and its LTO renamed copy match, other copies do not
+        """
+        regex = BPFHelper.symbol_regex("exec_simple_query")
+
+        for name in ("exec_simple_query", "exec_simple_query.lto_priv.0"):
+            self.assertTrue(re.match(regex, name), name)
+
+        for name in (
+            "exec_simple_query.lto_priv.0.cold",
+            "exec_simple_query.cold",
+            "exec_simple_query.isra.0",
+            "exec_simple_query.constprop.0",
+            "exec_simple_query.part.0",
+            "exec_simple_query_x",
+            "my_exec_simple_query",
+        ):
+            self.assertFalse(re.match(regex, name), name)

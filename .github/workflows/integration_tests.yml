@@ -81,16 +81,6 @@ jobs:
           ~/postgresql/bin/${{ matrix.psql_version }}/bin/initdb -D ~/postgresql_data/${{ matrix.psql_version }}
           ~/postgresql/bin/${{ matrix.psql_version }}/bin/pg_ctl -D ~/postgresql_data/${{ matrix.psql_version }} start
 
-          #sudo apt install curl ca-certificates gnupg
-          #sudo curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg >/dev/null
-          #sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-          #sudo apt update
-          #sudo apt install postgresql-${{ matrix.psql_version }} postgresql-${{ matrix.psql_version }}-dbgsym
-          #sudo /etc/init.d/postgresql start ${{ matrix.psql_version }}
-          #dpkg -L postgresql-${{ matrix.psql_version }}-dbgsym
-          #readelf --string-dump=.gnu_debuglink /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres
-          #objdump -TC /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres
-
       - name: Copy distribution BPF packages
         run: |
           cp -av /usr/lib/python3/dist-packages/bcc* $(python -c "import sysconfig; print(sysconfig.get_path('platlib'))")
@@ -180,7 +170,17 @@ jobs:
       - name: Check that the debug symbols are found and list inlined call sites
         run: python .github/scripts/check_inlined_sites.py /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres
 
+      - name: Get the PID of the postmaster
+        run: echo "PID=$(sudo head -1 /var/lib/postgresql/${{ matrix.psql_version }}/main/postmaster.pid)" >> "$GITHUB_ENV"
+
       - name: Check that pg_lock_tracer can be executed
-        run: |
-          PID=$(sudo head -1 /var/lib/postgresql/${{ matrix.psql_version }}/main/postmaster.pid)
-          sudo env "PATH=$PATH" pg_lock_tracer -x /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres -v -p $PID --statistics --dry-run
+        run: sudo env "PATH=$PATH" pg_lock_tracer -x /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres -v -p $PID --statistics --dry-run
+
+      - name: Check that pg_lw_lock_tracer can be executed
+        run: sudo env "PATH=$PATH" pg_lw_lock_tracer -p $PID --dry-run
+
+      - name: Check that pg_row_lock_tracer can be executed
+        run: sudo env "PATH=$PATH" pg_row_lock_tracer -x /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres -v -p $PID --statistics --dry-run
+
+      - name: Check that pg_spinlock_delay_tracer can be executed
+        run: sudo env "PATH=$PATH" pg_spinlock_delay_tracer -x /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres -v -p $PID --dry-run

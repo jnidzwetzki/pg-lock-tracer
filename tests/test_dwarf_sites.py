@@ -108,6 +108,29 @@ class LocationTests(unittest.TestCase):
         location = location_from_operations(operations, no_entry)
         self.assertEqual("unavailable", location.kind)
 
+    def test_frame_base(self):
+        """
+        A parameter relative to the frame base (e.g., a pointer to a local
+        variable of the function that contains the call site)
+        """
+        frame_base = lambda: ("bp", 16)  # noqa: E731
+
+        location = location_from_operations(
+            [("DW_OP_fbreg", [-80]), ("DW_OP_stack_value", [])], no_entry, frame_base
+        )
+        self.assertEqual(ArgLocation("address", register="bp", offset=-64), location)
+
+        location = location_from_operations(
+            [("DW_OP_fbreg", [-80])], no_entry, frame_base
+        )
+        self.assertEqual(ArgLocation("memory", register="bp", offset=-64), location)
+
+        # Unknown frame base
+        location = location_from_operations(
+            [("DW_OP_fbreg", [-80])], no_entry, lambda: None
+        )
+        self.assertEqual("unavailable", location.kind)
+
     def test_unavailable(self):
         """
         Unsupported locations
@@ -284,6 +307,26 @@ class ResolverTests(unittest.TestCase):
         self.assertNotIn(None, callers)
         self.assertIn("caller_constant", callers)
         self.assertIsNone(out_of_line.caller)
+
+    def test_canonical_frame_address(self):
+        """
+        The canonical frame address from the call frame information, at the
+        entry of a function it is the stack pointer + 8 (the return address)
+        """
+        resolver = DwarfSiteResolver(find_debug_info(self.binary))
+        with self.binary.open("rb") as binary:
+            symbols = ELFFile(binary).get_section_by_name(".symtab")
+            main = symbols.get_symbol_by_name("main")[0]["st_value"]
+
+        self.assertEqual(("sp", 8), resolver.canonical_frame_address(main))
+        self.assertIsNone(resolver.canonical_frame_address(0))
+
+        # The call frame information is read from the binary, if the debug
+        # information is a separate file
+        stripped, debug_file = self.split_debug_info("cfa")
+        with debug_file.open("rb") as debug:
+            resolver = DwarfSiteResolver(ELFFile(debug), stripped)
+            self.assertEqual(("sp", 8), resolver.canonical_frame_address(main))
 
     def test_unknown_function(self):
         """
