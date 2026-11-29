@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+
+import platform
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from elftools.elf.elffile import ELFFile
+
+from pg_lock_tracer.dwarf_sites import (
+    ArgLocation,
+    DwarfSiteResolver,
+    Site,
+    find_debug_info,
+    location_from_operations,
+    render_sites,
+)
+
+# A static function that is inlined into two callers (once with a constant
+# argument) and has an out-of-line copy because its address is taken
+FIXTURE = """
+static volatile long counter;
+
+__attribute__((noinline)) static void sink(void *lock, int mode) {
+  counter += (long)lock + mode;
+}
+
+static void grant(void *lock, int mode) {
+  sink(lock, mode);
+  counter++;
+}
+
+void caller_constant(void *lock) { grant(lock, 7); }
+
+void caller_register(void *lock, int mode) { grant(lock, mode); }
+
+void (*volatile keep)(void *, int) = grant;
+
+int main(void) {
+  caller_constant(0);
+  caller_register(0, 1);
+  keep(0, 2);
+  return 0;
+}
+"""
+
+GRANT_ARGS = (("lock", "void *"), ("mode", "int"))
+
+
+def no_entry():
+    return None
+
+
+class LocationTests(unittest.TestCase):
+    def test_register(self):
+        """
+        A parameter in a register
+        """
+        location = location_from_operations([("DW_OP_reg5", [])], no_entry)
+        self.assertEqual(ArgLocation("register", register="di"), location)
+
+        location = location_from_operations([("DW_OP_regx", [14])], no_entry)
+        self.assertEqual(ArgLocation("register", register="r14"), location)
+
+    def test_register_offset(self):
+        """
+        A parameter in memory (register + offset) or computed from a register
+        """
+        location = location_from_operations([("DW_OP_breg7", [16])], no_entry)
+        self.assertEqual(ArgLocation("memory", register="sp", offset=16), location)
+
+        location = location_from_operations(
+            [("DW_OP_breg3", [-8]), ("DW_OP_stack_value", [])], no_entry
+        )
+        self.assertEqual(ArgLocation("address", register="bx", offset=-8), location)
+
+    def test_constant(self):
+        """
+        A parameter that is a constant
+        """
+        for operations in (
+            [("DW_OP_lit7", []), ("DW_OP_stack_value", [])],
+            [("DW_OP_constu", [7]), ("DW_OP_stack_value", [])],
+            [("DW_OP_implicit_value", [[7, 0, 0, 0]])],
+        ):
+            location = location_from_operations(operations, no_entry)
+            self.assertEqual(ArgLocation("constant", value=7), location)
+
+    def test_entry_value(self):
+        """
+        A parameter that is the value of a register at the entry of the
+        function that contains the call site
+        """
+        operations = [
+            ("DW_OP_entry_value", [[("DW_OP_reg4", [])]]),
+            ("DW_OP_stack_value", []),
+        ]
+
+        location = location_from_operations(operations, lambda: 0x1000)
+        self.assertEqual(
+            ArgLocation("entry_value", register="si", entry_address=0x1000), location
+        )
+
+        # Unknown function entry
+        location = location_from_operations(operations, no_entry)
+        self.assertEqual("unavailable", location.kind)
+
+    def test_unavailable(self):
+        """
+        Unsupported locations
+        """
+        for operations in (
+            [],
+            [("DW_OP_fbreg", [-16])],
+            [("DW_OP_reg17", [])],
+            [("DW_OP_reg0", []), ("DW_OP_piece", [4])],
+        ):
+            location = location_from_operations(operations, no_entry)
+            self.assertEqual("unavailable", location.kind, operations)
+
+    def test_describe(self):
+        """
+        Human readable descriptions of the locations
+        """
+        for location, description in (
+            (ArgLocation("register", register="si"), "%rsi"),
+            (ArgLocation("register", register="r9"), "%r9"),
+            (ArgLocation("memory", register="sp", offset=16), "memory at %rsp+16"),
+            (ArgLocation("address", register="bx", offset=-8), "%rbx-8"),
+            (ArgLocation("constant", value=7), "constant 7"),
+            (ArgLocation("unavailable"), "optimized out"),
+        ):
+            self.assertEqual(description, location.describe())
+
+        entry_value = ArgLocation("entry_value", register="si", entry_address=0x100)
+        self.assertEqual(
+            "%rsi at the entry of LockAcquireExtended",
+            entry_value.describe("LockAcquireExtended"),
+        )
+        self.assertEqual("%rsi at the entry of 0x100", entry_value.describe())
+
+
+class RenderTests(unittest.TestCase):
+    def test_shared_programs(self):
+        """
+        Sites that read their parameters from the same locations share one
+        generated function
+        """
+        args = (
+            ("relation", "void *", ArgLocation("register", register="di")),
+            ("lockmode", "int", ArgLocation("register", register="si")),
+        )
+        sites = [
+            (Site("table_close", address, "inlined", args), "handle_table_close")
+            for address in (0x100, 0x200)
+        ]
+        other = Site(
+            "table_close",
+            0x300,
+            "inlined",
+            (args[0], ("lockmode", "int", ArgLocation("constant", value=1))),
+        )
+        sites.append((other, "handle_table_close"))
+
+        code, probes = render_sites(sites)
+
+        self.assertEqual(2, code.count("int site_table_close_"))
+        self.assertListEqual(
+            [
+                ("site_table_close_100", 0x100),
+                ("site_table_close_100", 0x200),
+                ("site_table_close_300", 0x300),
+            ],
+            probes,
+        )
+
+    def test_render_sites(self):
+        """
+        Generate the probes of two sites
+        """
+        entry_value = ArgLocation("entry_value", register="si", entry_address=0x100)
+        first = Site(
+            "GrantLock",
+            0x200,
+            "inlined",
+            (
+                ("lock", "void *", ArgLocation("register", register="r9")),
+                ("lockmode", "int", entry_value),
+            ),
+        )
+        second = Site(
+            "FastPathGrantRelationLock",
+            0x300,
+            "inlined",
+            (
+                ("relid", "u32", ArgLocation("unavailable")),
+                ("lockmode", "int", entry_value),
+            ),
+        )
+
+        code, probes = render_sites(
+            [(first, "handle_lock_grant"), (second, "handle_lock_fastpath_grant")]
+        )
+
+        # The entry value is stored once and used by both sites
+        self.assertEqual(1, code.count("BPF_HASH(entry_value_100_si, u64, u64);"))
+        self.assertListEqual(
+            [
+                ("entry_value_100_si_save", 0x100),
+                ("site_GrantLock_200", 0x200),
+                ("site_FastPathGrantRelationLock_300", 0x300),
+            ],
+            probes,
+        )
+
+        self.assertIn("void *lock = (void *)ctx->r9;", code)
+        self.assertIn("handle_lock_grant(ctx, lock, lockmode);", code)
+        self.assertIn("u32 relid = (u32)0;", code)
+        self.assertIn(
+            "int lockmode = lockmode_entry ? (int)*lockmode_entry : (int)-1;", code
+        )
+
+
+@unittest.skipUnless(
+    shutil.which("gcc") and platform.machine() == "x86_64", "needs gcc on x86_64"
+)
+class ResolverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.source = Path(cls.tmpdir.name) / "fixture.c"
+        cls.source.write_text(FIXTURE)
+        cls.binary = cls.compile("fixture")
+
+    @classmethod
+    def compile(cls, name, *flags):
+        """
+        Compile the fixture into a binary with debug information
+        """
+        binary = Path(cls.tmpdir.name) / name
+        subprocess.run(
+            [
+                "gcc",
+                "-O2",
+                "-g",
+                "-Wl,--build-id",
+                *flags,
+                "-o",
+                str(binary),
+                str(cls.source),
+            ],
+            check=True,
+        )
+        return binary
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmpdir.cleanup()
+
+    def test_find_sites(self):
+        """
+        Find the out-of-line and the inlined copies of a function
+        """
+        resolver = DwarfSiteResolver(find_debug_info(self.binary))
+        sites = resolver.find_sites("grant", "fixture.c", GRANT_ARGS)
+
+        kinds = sorted(site.kind for site in sites)
+        self.assertListEqual(["inlined", "inlined", "out_of_line"], kinds)
+
+        # The out-of-line copy gets the parameters via the calling convention
+        out_of_line = next(site for site in sites if site.kind == "out_of_line")
+        self.assertEqual(ArgLocation("register", register="di"), out_of_line.args[0][2])
+
+        # One inlined copy is called with the constant 7
+        modes = [site.args[1][2] for site in sites if site.kind == "inlined"]
+        self.assertIn(ArgLocation("constant", value=7), modes)
+
+        # The functions the copies are inlined into (which callers inline the
+        # function depends on the compiler, e.g., a call can be a tail call)
+        callers = [site.caller for site in sites if site.kind == "inlined"]
+        self.assertNotIn(None, callers)
+        self.assertIn("caller_constant", callers)
+        self.assertIsNone(out_of_line.caller)
+
+    def test_unknown_function(self):
+        """
+        Functions that do not exist have no sites
+        """
+        resolver = DwarfSiteResolver(find_debug_info(self.binary))
+        self.assertListEqual([], resolver.find_sites("missing", "fixture.c", ()))
+
+    def test_no_debug_info(self):
+        """
+        Binaries without debug information
+        """
+        stripped = Path(self.tmpdir.name) / "stripped"
+        subprocess.run(
+            ["objcopy", "--strip-debug", str(self.binary), str(stripped)], check=True
+        )
+        self.assertIsNone(find_debug_info(stripped))
+
+    def split_debug_info(self, name):
+        """
+        Split the binary into a stripped binary and a separate debug file
+        (like the -dbgsym packages of the distributions)
+        """
+        directory = Path(self.tmpdir.name) / name
+        directory.mkdir()
+        stripped = directory / "fixture"
+        debug_file = directory / "fixture.debug"
+        subprocess.run(
+            ["objcopy", "--only-keep-debug", str(self.binary), str(debug_file)],
+            check=True,
+        )
+        subprocess.run(
+            ["objcopy", "--strip-debug", str(self.binary), str(stripped)], check=True
+        )
+        return stripped, debug_file
+
+    def assert_sites_found(self, binary):
+        resolver = DwarfSiteResolver(find_debug_info(binary))
+        sites = resolver.find_sites("grant", "fixture.c", GRANT_ARGS)
+        self.assertEqual(3, len(sites))
+
+    def test_debug_info_by_build_id(self):
+        """
+        Find the debug information in the build-id based path
+        """
+        stripped, debug_file = self.split_debug_info("build_id")
+
+        notes = ELFFile(open(stripped, "rb")).get_section_by_name(  # noqa: SIM115
+            ".note.gnu.build-id"
+        )
+        build_id = next(notes.iter_notes())["n_desc"]
+
+        debug_dir = Path(self.tmpdir.name) / "build_id" / "debug"
+        build_id_file = debug_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+        build_id_file.parent.mkdir(parents=True)
+        debug_file.rename(build_id_file)
+
+        with mock.patch("pg_lock_tracer.dwarf_sites.DEBUG_DIR", debug_dir):
+            self.assert_sites_found(stripped)
+
+    def test_debug_info_by_debuglink(self):
+        """
+        Find the debug information referenced by the .gnu_debuglink section
+        """
+        stripped, debug_file = self.split_debug_info("debuglink")
+        subprocess.run(
+            ["objcopy", f"--add-gnu-debuglink={debug_file}", str(stripped)],
+            check=True,
+            cwd=debug_file.parent,
+        )
+
+        self.assert_sites_found(stripped)
+
+    def test_link_time_optimization(self):
+        """
+        With link time optimization, the copies of a function are part of the
+        '<artificial>' compile units created by the linker, while the compile
+        unit of the source file contains only the declaration
+        """
+        binary = self.compile("fixture_lto", "-flto")
+        resolver = DwarfSiteResolver(find_debug_info(binary))
+        sites = resolver.find_sites("grant", "fixture.c", GRANT_ARGS)
+
+        kinds = [site.kind for site in sites]
+        self.assertEqual(1, kinds.count("out_of_line"))
+        self.assertIn("inlined", kinds)
+
+        inlined = [site for site in sites if site.kind == "inlined"]
+        self.assertTrue(any(not site.unavailable_args for site in inlined))
+
+    @unittest.skipUnless(shutil.which("dwz"), "needs dwz")
+    def test_dwz_supplementary_file(self):
+        """
+        Debug information compressed with dwz (like the -dbgsym packages of
+        Debian and Ubuntu) moves parts of the debug information, such as the
+        function names, into a supplementary file
+        """
+        directory = Path(self.tmpdir.name) / "dwz"
+        directory.mkdir()
+        binaries = [self.compile(f"dwz/fixture{i}") for i in range(2)]
+        subprocess.run(
+            ["dwz", "-m", "common.debug", "-M", "common.debug"]
+            + [binary.name for binary in binaries],
+            check=True,
+            cwd=directory,
+        )
+
+        elf = ELFFile(open(binaries[0], "rb"))  # noqa: SIM115
+        self.assertIsNotNone(elf.get_section_by_name(".gnu_debugaltlink"))
+
+        self.assert_sites_found(binaries[0])
+
+        # The debug information is unusable without the supplementary file
+        (directory / "common.debug").unlink()
+        self.assertIsNone(find_debug_info(binaries[0]))

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 import unittest
+from unittest import mock
 
-from pg_lock_tracer.helper import PostgreSQLLockHelper
+from pg_lock_tracer.helper import BPFHelper, PostgreSQLLockHelper
 
 
 class UNITTests(unittest.TestCase):
@@ -127,3 +128,34 @@ class UNITTests(unittest.TestCase):
 
         # Only unique values are present
         self.assertListEqual([my_locks[0], my_locks[4]], decoded_my_locks)
+
+    def test_raise_open_files_limit(self):
+        """
+        Raise the soft limit of open files to the hard limit if needed
+        """
+        module = "pg_lock_tracer.helper.resource"
+
+        # The soft limit is sufficient
+        with (
+            mock.patch(f"{module}.getrlimit", return_value=(1024, 4096)),
+            mock.patch(f"{module}.setrlimit") as setrlimit,
+        ):
+            BPFHelper.raise_open_files_limit(512)
+        setrlimit.assert_not_called()
+
+        # The soft limit is raised to the hard limit
+        with (
+            mock.patch(f"{module}.getrlimit", return_value=(1024, 4096)),
+            mock.patch(f"{module}.setrlimit") as setrlimit,
+        ):
+            BPFHelper.raise_open_files_limit(2000)
+        setrlimit.assert_called_once_with(mock.ANY, (4096, 4096))
+
+        # The hard limit is too low
+        with (
+            mock.patch(f"{module}.getrlimit", return_value=(1024, 1500)),
+            mock.patch(f"{module}.setrlimit") as setrlimit,
+            self.assertRaisesRegex(ValueError, "ulimit -n"),
+        ):
+            BPFHelper.raise_open_files_limit(2000)
+        setrlimit.assert_not_called()

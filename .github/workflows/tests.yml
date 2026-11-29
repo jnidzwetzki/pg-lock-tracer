@@ -20,7 +20,7 @@ jobs:
       - name: Install needed tools
         run: |
           sudo apt update
-          sudo apt install python3-bpfcc
+          sudo apt install python3-bpfcc dwz
 
       - name: Setup python ${{ matrix.python_version }}
         uses: actions/setup-python@v7

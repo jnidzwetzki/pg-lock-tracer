@@ -13,8 +13,16 @@ jobs:
       matrix:
         psql_version: ['14.20', '15.15', '16.11', '17.7', '18.1']
         python_version: ['3.11', '3.12', '3.13', '3.14']
+        build_type: ['debug']
+        # Optimized builds (like production builds), where functions are inlined
+        include:
+          - {psql_version: '14.20', python_version: '3.13', build_type: 'release'}
+          - {psql_version: '15.15', python_version: '3.13', build_type: 'release'}
+          - {psql_version: '16.11', python_version: '3.13', build_type: 'release'}
+          - {psql_version: '17.7', python_version: '3.13', build_type: 'release'}
+          - {psql_version: '18.1', python_version: '3.13', build_type: 'release'}
 
-    name: PostgreSQL ${{ matrix.psql_version }} and Python ${{ matrix.python_version }} integration test
+    name: PostgreSQL ${{ matrix.psql_version }} (${{ matrix.build_type }}) and Python ${{ matrix.python_version }} integration test
     runs-on: ubuntu-24.04
 
     steps:
@@ -32,12 +40,12 @@ jobs:
         run: |
           sudo apt install python3-bpfcc systemtap-sdt-dev flex bison lcov build-essential libxml2-dev libssl-dev zlib1g-dev libreadline-dev
 
-      - name: Cache PostgreSQL build ${{ matrix.psql_version }}
+      - name: Cache PostgreSQL build ${{ matrix.psql_version }} (${{ matrix.build_type }})
         id: postgresql-cache
         uses: actions/cache@v6
         with:
           path: ~/postgresql
-          key: postgresql-${{ matrix.psql_version }}-${{ hashFiles('.github/workflows/*') }}
+          key: postgresql-${{ matrix.psql_version }}-${{ matrix.build_type }}-${{ hashFiles('.github/workflows/*') }}
 
       - name: Build PostgreSQL
         if: steps.postgresql-cache.outputs.cache-hit != 'true'
@@ -54,7 +62,14 @@ jobs:
           
           tar jxf postgresql.tar.bz2 --strip-components 1 -C .
 
-          CFLAGS="-ggdb -Og -g3 -fno-omit-frame-pointer" ./configure --prefix=$HOME/postgresql/bin/${{ matrix.psql_version }} --with-openssl --with-readline --with-zlib --with-libxml --enable-dtrace
+          if [ "${{ matrix.build_type }}" = "release" ]; then
+            # Similar to the flags of the distribution packages
+            CFLAGS="-g -O2 -fstack-protector-strong -Wformat -Werror=format-security"
+          else
+            CFLAGS="-ggdb -Og -g3 -fno-omit-frame-pointer"
+          fi
+
+          CFLAGS="$CFLAGS" ./configure --prefix=$HOME/postgresql/bin/${{ matrix.psql_version }} --with-openssl --with-readline --with-zlib --with-libxml --enable-dtrace
           make -j 8
 
       - name: Install PostgreSQL
@@ -84,7 +99,11 @@ jobs:
 
       - name: Install package
         run: python -m pip install .
-      
+
+      - name: Check that the release build has inlined call sites
+        if: matrix.build_type == 'release'
+        run: python .github/scripts/check_inlined_sites.py ~/postgresql/bin/${{ matrix.psql_version }}/bin/postgres
+
       - name: Check that pg_lock_tracer can be executed
         run: |
            pg_lock_tracer --version
@@ -110,3 +129,58 @@ jobs:
         run: |
            pg_spinlock_delay_tracer --version
            sudo env "PATH=$PATH" pg_spinlock_delay_tracer -x ~/postgresql/bin/${{ matrix.psql_version }}/bin/postgres -v -p $(pidof postgres) --dry-run
+
+  pgdg:
+    strategy:
+      fail-fast: false
+      matrix:
+        psql_version: ['14', '15', '16', '17', '18']
+
+    name: PostgreSQL ${{ matrix.psql_version }} (PGDG package) integration test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install PostgreSQL and debug symbols from apt.postgresql.org
+        run: |
+          # Remove an existing repository configuration of the runner image
+          sudo grep -l -r "apt.postgresql.org" /etc/apt/sources.list.d | xargs -r sudo rm -f
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt update
+          sudo apt install -y python3-bpfcc postgresql-${{ matrix.psql_version }} postgresql-${{ matrix.psql_version }}-dbgsym
+
+          # The runner image disables the creation of the main cluster on package installation
+          if ! pg_lsclusters --no-header | awk '{print $1 " " $2}' | grep -qx "${{ matrix.psql_version }} main"; then
+            sudo pg_createcluster ${{ matrix.psql_version }} main
+          fi
+          sudo pg_ctlcluster ${{ matrix.psql_version }} main start
+          pg_lsclusters
+
+      - name: Show the debug information of the binary
+        run: |
+          file -L /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres
+          readelf -n /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres | grep "Build ID"
+
+      - name: Copy distribution BPF packages
+        run: |
+          cp -av /usr/lib/python3/dist-packages/bcc* $(python -c "import sysconfig; print(sysconfig.get_path('platlib'))")
+          sudo env "PATH=$PATH" python -c "import sys, bcc; print(sys.version)"
+
+      - name: Install package
+        run: python -m pip install .
+
+      - name: Check that the debug symbols are found and list inlined call sites
+        run: python .github/scripts/check_inlined_sites.py /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres
+
+      - name: Check that pg_lock_tracer can be executed
+        run: |
+          PID=$(sudo head -1 /var/lib/postgresql/${{ matrix.psql_version }}/main/postmaster.pid)
+          sudo env "PATH=$PATH" pg_lock_tracer -x /usr/lib/postgresql/${{ matrix.psql_version }}/bin/postgres -v -p $PID --statistics --dry-run

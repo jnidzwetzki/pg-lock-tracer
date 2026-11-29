@@ -32,6 +32,7 @@ dependencies = [
 	"igraph",
 	"prettytable",
 	"psycopg2",
+	"pyelftools",
 ]
 dynamic = ["version"]
 

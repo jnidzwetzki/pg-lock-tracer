@@ -3,6 +3,7 @@ Helper classes
 """
 
 import os
+import resource
 from pathlib import Path
 from typing import ClassVar
 
@@ -146,6 +147,26 @@ class BPFHelper:
                 raise ValueError(
                     f"Pid {pid} does not belong to binary {executable}. Executable is {binary}"
                 )
+
+    @staticmethod
+    def raise_open_files_limit(required):
+        """
+        Each attached probe keeps a file descriptor open (the perf event) and
+        each loaded BPF program another one. Raise the soft limit of open files
+        (often 1024) to the hard limit, if the required number exceeds it.
+        """
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft == resource.RLIM_INFINITY or soft >= required:
+            return
+
+        if hard != resource.RLIM_INFINITY and hard < required:
+            raise ValueError(
+                f"Attaching the probes needs about {required} open files, but "
+                f"the limit is {hard} (see 'ulimit -n')"
+            )
+
+        new_soft = required if hard == resource.RLIM_INFINITY else hard
+        resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
 
     @staticmethod
     def register_ebpf_probe(

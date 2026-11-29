@@ -972,8 +972,37 @@ ruff format src tests
 ```
 
 ## PostgreSQL Build
-The software is tested with PostgreSQL versions 14, 15, 16, 17, and 18. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started.
+The software is tested with PostgreSQL versions 14, 15, 16, 17, and 18. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
 
 It is recommended to compile PostgreSQL with the following CFLAGS: `CFLAGS="-ggdb -Og -g3 -fno-omit-frame-pointer"`. 
+
+### Production Builds (Experimental)
+
+> [!WARNING]
+> `pg_lock_tracer` now supports experimental optimized production builds on x86_64. In these builds, the compiler inlines functions into their callers. For example, `GrantLock` is inlined into `LockAcquireExtended`, and `FastPathGrantRelationLock` appears only as an inlined copy. A _uprobe_ on the function symbol will not detect calls to these inlined copies.
+
+If [DWARF](https://dwarfstd.org/) debug information is available, `pg_lock_tracer` uses it to find all inlined copies of the traced functions and attaches a probe to each one. It reads function parameters, such as the lock mode, from the locations given by the debug information, like registers. The tool searches for debug information in the binary itself (if PostgreSQL is compiled with `-g`), in `/usr/lib/debug/.build-id/`, and in the file referenced by the `.gnu_debuglink` section. To install debug symbols from [apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt), use the following command:
+
+```shell
+apt install postgresql-17-dbgsym
+```
+
+When you start `pg_lock_tracer`, it lists the inlined copies being probed. If you use the `-v` option, it shows more details about these copies and where the parameters are located.
+
+```
+===> Function FastPathGrantRelationLock not found in the binary (probably inlined), falling back to the DWARF debug information; this may take a while
+===> GrantLock: probed on its symbol and at 5 inlined copies
+===> FastPathGrantRelationLock: no symbol, probed at 1 inlined copy
+```
+
+Limitations:
+
+* Only x86_64 is supported.
+* Reading the debug information takes a few seconds at startup. The packages of the Linux distributions are built with link time optimization (LTO), which inlines functions across source files. For these packages, reading the debug information takes up to a minute, and several hundred inlined copies are probed (e.g., `table_close` alone is inlined at more than 600 places).
+* Parameters that are optimized out at an inlined copy are shown as `Unknown` (e.g., the lock mode).
+* The return of a completely inlined function cannot be traced. For example, if `exec_simple_query` is inlined, no `QUERY_END` events are generated.
+* Stack traces (`-s`) require frame pointers (`-fno-omit-frame-pointer`), which are omitted by many production builds.
+* If neither the function symbol nor debug information is available, `pg_lock_tracer` stops with an error that asks to install the debug symbols.
+
 
 `pg_lw_lock_trace` uses [USDT probes](https://www.postgresql.org/docs/current/dynamic-trace.html). Therefore, PostgreSQL has to be compiled with `--enable-dtrace` to use this script. 
