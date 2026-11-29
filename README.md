@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="pg-lock-tracer logo" width="300">
+  <img src="https://raw.githubusercontent.com/jnidzwetzki/pg-lock-tracer/main/docs/logo.png" alt="pg-lock-tracer logo" width="300">
 </p>
 
 # Lock tracing tools for PostgreSQL
@@ -497,17 +497,7 @@ If you want to install the latest development snapshot of the tools, the followi
 pip install git+https://github.com/jnidzwetzki/pg-lock-tracer
 ```
 
-To work on the tools, clone the repository and install the package in editable mode together with the development dependencies (`pytest` and `ruff`). The tests, the linter, and the formatter can then be executed as follows:
-
-```shell
-git clone https://github.com/jnidzwetzki/pg-lock-tracer
-cd pg-lock-tracer
-pip install -e . -r requirements_dev.txt
-
-pytest
-ruff check src tests
-ruff format src tests
-```
+Want to work on the tools themselves? See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup.
 
 ### PostgreSQL Build
 The software is tested with PostgreSQL versions 15, 16, 17, 18, and 19. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
