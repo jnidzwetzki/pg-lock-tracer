@@ -166,6 +166,32 @@ class CallSiteTests(unittest.TestCase):
             name="/bin/postgres", addr=0x200, fn_name="site_GrantLock_200"
         )
 
+    def test_attach_failure(self):
+        """
+        A copy that cannot be probed (e.g., an instruction that uprobes on
+        arm64 refuse) is reported and does not stop the tracer
+        """
+        tracer, _ = self.resolve([], [site(0x200), site(0x300), site(0x400)])
+        bpf_instance = mock.Mock()
+
+        def attach_uprobe(name, addr, fn_name):
+            if addr in (0x200, 0x400):
+                raise Exception(f"Failed to attach BPF program {fn_name} to uprobe")
+
+        bpf_instance.attach_uprobe.side_effect = attach_uprobe
+
+        with mock.patch("builtins.print") as output:
+            tracer.attach(bpf_instance, PROBES)
+
+        self.assertEqual(3, bpf_instance.attach_uprobe.call_count)
+        self.assertListEqual(
+            [
+                "===> Warning: GrantLock: 2 copies could not be probed, "
+                "calls of these copies are not traced"
+            ],
+            [call.args[0] for call in output.call_args_list],
+        )
+
     def test_print_probe_details(self):
         """
         The verbose output describes the probes of a function

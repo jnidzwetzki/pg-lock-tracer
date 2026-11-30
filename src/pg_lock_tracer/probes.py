@@ -62,6 +62,9 @@ class ProbeSites:
         # The probes at the copies as (BPF function name, address)
         self.site_probes = []
 
+        # Map: address of a copy -> name of the function
+        self.site_functions = {}
+
     def resolve_symbols(self, probes):
         """
         Resolve the symbols of the probed functions. Returns a map of the
@@ -169,6 +172,7 @@ class ProbeSites:
             sites.extend((site, probe.handler) for site in probe_sites)
 
         site_probes, self.site_probes = render_sites(sites)
+        self.site_functions = {site.address: site.function for site, _ in sites}
         return site_probes
 
     def partial_copies(self, function):
@@ -246,7 +250,7 @@ class ProbeSites:
                 copy = "copy"
 
             details = ", ".join(
-                f"{name} from {location.describe(site.caller)}"
+                f"{name} from {location.describe(site.caller, site.arch)}"
                 for name, _, location in site.args
             )
             details = f": {details}" if details else ""
@@ -282,7 +286,54 @@ class ProbeSites:
                 probe.on_enter,
             )
 
+        self.attach_site_probes(bpf_instance)
+
+    def attach_site_probes(self, bpf_instance):
+        """
+        Attach the probes at the copies of the functions. A copy that cannot
+        be probed does not stop the tracer, since the other copies can still
+        be traced. For example, uprobes on arm64 refuse some instructions
+        (e.g., exclusive loads and stores), which can be the first
+        instruction of an inlined copy.
+        """
+        # Map: function name -> addresses of the copies that are not probed
+        failed = {}
+        failed_entries = []
+
         for fn_name, address in self.site_probes:
-            bpf_instance.attach_uprobe(name=self.path, addr=address, fn_name=fn_name)
+            try:
+                bpf_instance.attach_uprobe(
+                    name=self.path, addr=address, fn_name=fn_name
+                )
+            except Exception as error:
+                # BCC raises a plain Exception if a probe cannot be attached
+                if self.verbose:
+                    print(
+                        f"Unable to attach {fn_name} at address {address:#x}: {error}"
+                    )
+
+                # The probe that stores parameters for the copies at the
+                # entry of the containing function (DW_OP_entry_value)
+                if fn_name.startswith("entry_value_"):
+                    failed_entries.append(address)
+                else:
+                    function = self.site_functions.get(address, fn_name)
+                    failed.setdefault(function, []).append(address)
+                continue
+
             if self.verbose:
                 print(f"Attaching {fn_name} at address {address:#x}")
+
+        for function, addresses in failed.items():
+            count = len(addresses)
+            print(
+                f"===> Warning: {function}: {count} "
+                f"{_plural(count, 'copy', 'copies')} could not be probed, "
+                "calls of these copies are not traced"
+            )
+
+        for address in failed_entries:
+            print(
+                f"===> Warning: unable to probe the function entry at {address:#x}, "
+                "parameters read from there are shown as unknown"
+            )

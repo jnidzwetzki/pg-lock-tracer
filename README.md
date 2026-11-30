@@ -150,16 +150,16 @@ It is recommended to compile PostgreSQL with the following CFLAGS: `CFLAGS="-ggd
 #### Production Builds (Experimental)
 
 > [!WARNING]
-> `pg_lock_tracer` and `pg_spinlock_delay_tracer` now support experimental optimized production builds on x86_64. In these builds, the compiler inlines functions into their callers. For example, `GrantLock` is inlined into `LockAcquireExtended`, `FastPathGrantRelationLock` appears only as an inlined copy, and the spin counting of `perform_spin_delay` is inlined into `s_lock`. A _uprobe_ on the function symbol will not detect calls to these inlined copies.
+> `pg_lock_tracer` and `pg_spinlock_delay_tracer` now support experimental optimized production builds on x86_64 and arm64 (aarch64). In these builds, the compiler inlines functions into their callers. For example, `GrantLock` is inlined into `LockAcquireExtended`, `FastPathGrantRelationLock` appears only as an inlined copy, and the spin counting of `perform_spin_delay` is inlined into `s_lock`. A _uprobe_ on the function symbol will not detect calls to these inlined copies.
 
 The following table shows which tools work with which PostgreSQL builds:
 
 | Tool | Traced via | Debug build | Production build (e.g., `-O2`, LTO) |
 |---|---|---|---|
-| `pg_lock_tracer` | _uprobes_ on lock, table, transaction, and query functions | ✅ | ⚠️ Experimental (x86_64), needs the debug symbols to trace inlined functions |
+| `pg_lock_tracer` | _uprobes_ on lock, table, transaction, and query functions | ✅ | ⚠️ Experimental (x86_64 and arm64), needs the debug symbols to trace inlined functions |
 | `pg_lw_lock_tracer` | USDT probes | ✅ (with `--enable-dtrace`) | ✅ with `--enable-dtrace` (the apt.postgresql.org packages are built with it) |
 | `pg_row_lock_tracer` | _uprobe_ on `heapam_tuple_lock` | ✅ | ✅ (the function is called via the table access method and is never inlined) |
-| `pg_spinlock_delay_tracer` | _uprobe_ on `perform_spin_delay` | ✅ | ⚠️ Experimental (x86_64), needs the debug symbols to trace the inlined copies; without them, only calls of the out-of-line copy are traced (with LTO, almost none) |
+| `pg_spinlock_delay_tracer` | _uprobe_ on `perform_spin_delay` | ✅ | ⚠️ Experimental (x86_64 and arm64), needs the debug symbols to trace the inlined copies; without them, only calls of the out-of-line copy are traced (with LTO, almost none) |
 
 If [DWARF](https://dwarfstd.org/) debug information is available, `pg_lock_tracer` and `pg_spinlock_delay_tracer` use it to find all inlined copies of the traced functions and attach a probe to each one. They read function parameters, such as the lock mode, from the locations given by the debug information, like registers. The tools search for debug information in the binary itself (if PostgreSQL is compiled with `-g`), in `/usr/lib/debug/.build-id/`, and in the file referenced by the `.gnu_debuglink` section. To install debug symbols from [apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt), use the following command:
 
@@ -177,7 +177,8 @@ When you start one of these tools, it lists the inlined copies being probed. If 
 
 Limitations:
 
-* Only x86_64 is supported.
+* Only x86_64 and arm64 (aarch64) are supported. On other architectures, only the function symbols are probed.
+* On arm64, uprobes cannot be placed on some instructions (e.g., exclusive loads and stores). If an inlined copy starts with such an instruction, it is not probed, and `pg_lock_tracer` prints a warning at startup.
 * Reading the debug information takes a few seconds at startup. The packages of the Linux distributions are built with link time optimization (LTO), which inlines functions across source files. For these packages, reading the debug information takes up to a minute, and several hundred inlined copies are probed (e.g., `table_close` alone is inlined at more than 600 places).
 * Parameters that are optimized out at an inlined copy are shown as `Unknown` (e.g., the lock mode).
 * Each inlined copy is probed at its entry address only. If the compiler duplicates the code of an inlined copy into several paths (e.g., when it creates versions of a loop), calls on the other paths are not traced.

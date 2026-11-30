@@ -96,12 +96,15 @@ The packages of the Linux distributions need two extensions:
   information (e.g., the function names) into a supplementary file, which
   is referenced by the .gnu_debugaltlink section and loaded as well.
 
-Only x86_64 is supported.
+x86_64 and arm64 (aarch64) are supported. The architecture is taken from
+the ELF header of the binary (see Architecture). The examples above are
+x86_64; on arm64, the registers are x0 ... x30 and sp, which are read from
+ctx->regs[0] ... ctx->regs[30] and ctx->sp.
 """
 
 import bisect
 import os
-import platform
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,25 +118,95 @@ from elftools.dwarf.locationlists import (
 from elftools.dwarf.ranges import BaseAddressEntry as RangeBaseAddressEntry
 from elftools.elf.elffile import ELFFile
 
-# DWARF register numbers to the names of the pt_regs fields (x86_64)
-X86_64_REGISTERS = [
-    "ax",
-    "dx",
-    "cx",
-    "bx",
-    "si",
-    "di",
-    "bp",
-    "sp",
-    "r8",
-    "r9",
-    "r10",
-    "r11",
-    "r12",
-    "r13",
-    "r14",
-    "r15",
-]
+
+@dataclass(frozen=True)
+class Architecture:
+    """
+    The registers of a CPU architecture. registers maps the DWARF register
+    numbers to the pt_regs members used in the generated BPF code (read as
+    ctx->member), and display_names to their names in assembly.
+    """
+
+    name: str
+    registers: tuple[str, ...]
+    display_names: tuple[str, ...]
+
+    def register(self, number):
+        """
+        The pt_regs member of a DWARF register number, or None for a
+        register that is not supported (e.g., a SSE or SIMD register)
+        """
+        if number is None or not 0 <= number < len(self.registers):
+            return None
+        return self.registers[number]
+
+    def display(self, member):
+        """
+        The name of a pt_regs member in assembly (e.g., 'si' -> '%rsi')
+        """
+        if member in self.registers:
+            return self.display_names[self.registers.index(member)]
+        return member
+
+
+# The DWARF register numbers of the System V AMD64 ABI
+X86_64 = Architecture(
+    "x86_64",
+    registers=(
+        "ax",
+        "dx",
+        "cx",
+        "bx",
+        "si",
+        "di",
+        "bp",
+        "sp",
+        "r8",
+        "r9",
+        "r10",
+        "r11",
+        "r12",
+        "r13",
+        "r14",
+        "r15",
+    ),
+    display_names=(
+        "%rax",
+        "%rdx",
+        "%rcx",
+        "%rbx",
+        "%rsi",
+        "%rdi",
+        "%rbp",
+        "%rsp",
+        "%r8",
+        "%r9",
+        "%r10",
+        "%r11",
+        "%r12",
+        "%r13",
+        "%r14",
+        "%r15",
+    ),
+)
+
+# The DWARF register numbers of the AArch64 ABI (x0 ... x30, sp)
+AARCH64 = Architecture(
+    "aarch64",
+    registers=(*(f"regs[{number}]" for number in range(31)), "sp"),
+    display_names=(*(f"x{number}" for number in range(31)), "sp"),
+)
+
+# The architectures by the e_machine field of the ELF header
+ARCHITECTURES = {"EM_X86_64": X86_64, "EM_AARCH64": AARCH64}
+
+
+def architecture_of(elf):
+    """
+    The architecture of an ELF file, or None if it is not supported
+    """
+    return ARCHITECTURES.get(elf["e_machine"])
+
 
 # The value used for a parameter that is not available at a call site
 UNAVAILABLE_VALUES = {"int": "-1"}
@@ -163,11 +236,11 @@ class ArgLocation:
     value: int = 0
     entry_address: int = 0
 
-    def describe(self, caller=None):
+    def describe(self, caller=None, arch=X86_64):
         """
         A human readable description of the location (e.g., '%rsi')
         """
-        register = _register_display_name(self.register) if self.register else ""
+        register = arch.display(self.register) if self.register else ""
 
         if self.kind == "register":
             return register
@@ -182,22 +255,14 @@ class ArgLocation:
         return "optimized out"
 
 
-def _register_display_name(register):
-    """
-    The name of a pt_regs register as used in assembly (e.g., 'si' -> '%rsi')
-    """
-    if register.startswith("r") and register[1:].isdigit():
-        return f"%{register}"
-    return f"%r{register}"
-
-
 @dataclass(frozen=True)
 class Site:
     """
     A call site of a function. kind is 'out_of_line' for the concrete copy
     of the function and 'inlined' for an inlined copy. caller is the name of
     the (concrete) function an inlined copy is inlined into, and via lists
-    the inlined functions in between (innermost first).
+    the inlined functions in between (innermost first). arch is the
+    architecture of the binary, whose registers the locations refer to.
     """
 
     function: str
@@ -206,6 +271,7 @@ class Site:
     args: tuple[tuple[str, str, ArgLocation], ...]
     caller: str | None = None
     via: tuple[str, ...] = ()
+    arch: Architecture = X86_64
 
     @property
     def unavailable_args(self):
@@ -219,12 +285,14 @@ def find_debug_info(binary):
 
     The debug information is searched in the binary itself, in the build-id
     based path (e.g., installed by the -dbgsym packages), and in the file
-    referenced by the .gnu_debuglink section.
+    referenced by the .gnu_debuglink section. Binaries of an architecture
+    that is not supported (see ARCHITECTURES) have no usable debug
+    information.
     """
-    if platform.machine() != "x86_64":
-        return None
-
     elf = _open_elf(binary)
+
+    if architecture_of(elf) is None:
+        return None
 
     if _usable_debug_info(elf):
         return elf
@@ -321,6 +389,10 @@ class DwarfSiteResolver:
         the binary (if the debug information is a separate file), which
         contains the call frame information.
         """
+        self.arch = architecture_of(elf)
+        if self.arch is None:
+            raise ValueError(f"Unsupported architecture {elf['e_machine']}")
+
         self.dwarf = elf.get_dwarf_info()
         self.binary = binary
         self.location_parser = LocationParser(self.dwarf.location_lists())
@@ -397,7 +469,9 @@ class DwarfSiteResolver:
                     caller = _die_name(_containing_function(die))
                     via = _inlined_callers(die)
 
-                sites.append(Site(function, address, kind, site_args, caller, via))
+                sites.append(
+                    Site(function, address, kind, site_args, caller, via, self.arch)
+                )
 
         return sorted(sites, key=lambda site: site.address)
 
@@ -552,6 +626,7 @@ class DwarfSiteResolver:
             operations,
             lambda: _function_entry(self, cu, site_die),
             lambda: self._frame_base(site_die, address),
+            self.arch,
         )
 
     def _frame_base(self, die, address):
@@ -575,7 +650,7 @@ class DwarfSiteResolver:
         if name == "DW_OP_call_frame_cfa":
             return self.canonical_frame_address(address)
 
-        register = _register_name(name, args, "DW_OP_breg")
+        register = _register_name(name, args, "DW_OP_breg", self.arch)
         if register:
             return register, args[-1]
 
@@ -605,10 +680,11 @@ class DwarfSiteResolver:
 
         if rule is None or rule.expr is not None or rule.reg is None:
             return None
-        if rule.reg >= len(X86_64_REGISTERS):
+        register = self.arch.register(rule.reg)
+        if register is None:
             return None
 
-        return X86_64_REGISTERS[rule.reg], rule.offset
+        return register, rule.offset
 
     def _read_call_frame_information(self):
         """
@@ -749,14 +825,15 @@ CONSTANT_OPERATIONS = {
 }
 
 
-def location_from_operations(operations, function_entry, frame_base=None):
+def location_from_operations(operations, function_entry, frame_base=None, arch=X86_64):
     """
     Translate a DWARF location expression, given as a list of
     (operation name, arguments), into an ArgLocation. function_entry is a
     callable returning the entry address of the function that contains the
     call site (needed for DW_OP_entry_value), frame_base a callable
     returning the frame base at the call site as (register, offset) or None
-    (needed for DW_OP_fbreg).
+    (needed for DW_OP_fbreg). arch is the architecture whose DWARF register
+    numbers the operations use.
     """
     ops = list(operations)
 
@@ -771,12 +848,12 @@ def location_from_operations(operations, function_entry, frame_base=None):
     name, args = ops[0]
 
     # Register: DW_OP_reg0 ... DW_OP_reg31, DW_OP_regx
-    register = _register_name(name, args, "DW_OP_reg")
+    register = _register_name(name, args, "DW_OP_reg", arch)
     if register and not stack_value:
         return ArgLocation("register", register=register)
 
     # Register + offset: DW_OP_breg0 ... DW_OP_breg31, DW_OP_bregx
-    register = _register_name(name, args, "DW_OP_breg")
+    register = _register_name(name, args, "DW_OP_breg", arch)
     if register:
         kind = "address" if stack_value else "memory"
         return ArgLocation(kind, register=register, offset=args[-1])
@@ -804,7 +881,7 @@ def location_from_operations(operations, function_entry, frame_base=None):
     if stack_value and name in ("DW_OP_entry_value", "DW_OP_GNU_entry_value"):
         inner = args[0]
         if len(inner) == 1:
-            register = _register_name(*inner[0], "DW_OP_reg")
+            register = _register_name(*inner[0], "DW_OP_reg", arch)
             entry_address = function_entry()
             if register and entry_address is not None:
                 return ArgLocation(
@@ -814,7 +891,7 @@ def location_from_operations(operations, function_entry, frame_base=None):
     return ArgLocation("unavailable")
 
 
-def _register_name(name, args, prefix):
+def _register_name(name, args, prefix, arch):
     """
     The pt_regs field of the register of a DW_OP_regN/DW_OP_regx (or
     bregN/bregx) operation, or None if the operation is something else or
@@ -828,10 +905,7 @@ def _register_name(name, args, prefix):
     elif name.startswith(prefix) and suffix.isdigit():
         number = int(suffix)
 
-    if number is None or number >= len(X86_64_REGISTERS):
-        return None
-
-    return X86_64_REGISTERS[number]
+    return arch.register(number)
 
 
 def _die_name(die):
@@ -883,7 +957,7 @@ def render_sites(sites):
             if location.kind == "entry_value":
                 key = (location.entry_address, location.register)
                 if key not in entry_value_maps:
-                    map_name = f"entry_value_{key[0]:x}_{key[1]}"
+                    map_name = f"entry_value_{key[0]:x}_{_identifier(key[1])}"
                     entry_value_maps[key] = map_name
                     code.append(_render_entry_value_probe(map_name, location.register))
                     probes.append((f"{map_name}_save", location.entry_address))
@@ -918,6 +992,13 @@ def render_sites(sites):
         probes.append((functions[body], site.address))
 
     return "\n".join(code), probes
+
+
+def _identifier(member):
+    """
+    A pt_regs member as part of a C identifier (e.g., 'regs[19]' -> 'regs_19')
+    """
+    return re.sub(r"\W+", "_", member).strip("_")
 
 
 def _declaration(ctype, name):

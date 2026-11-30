@@ -14,6 +14,9 @@ jobs:
         psql_version: ['15.15', '16.11', '17.7', '18.1', '19.0']
         python_version: ['3.11', '3.12', '3.13', '3.14']
         build_type: ['debug']
+        # The arm64 entries below conflict with this value, so they are added
+        # as new combinations (instead of being merged into the x86_64 ones)
+        arch: ['x86_64']
         # Optimized builds (like production builds), where functions are inlined
         include:
           - {psql_version: '15.15', python_version: '3.13', build_type: 'release'}
@@ -21,9 +24,13 @@ jobs:
           - {psql_version: '17.7', python_version: '3.13', build_type: 'release'}
           - {psql_version: '18.1', python_version: '3.13', build_type: 'release'}
           - {psql_version: '19.0', python_version: '3.13', build_type: 'release'}
+          # arm64
+          - {psql_version: '17.7', python_version: '3.13', build_type: 'release', arch: 'arm64'}
+          - {psql_version: '19.0', python_version: '3.13', build_type: 'release', arch: 'arm64'}
+          - {psql_version: '19.0', python_version: '3.13', build_type: 'debug', arch: 'arm64'}
 
-    name: PostgreSQL ${{ matrix.psql_version }} (${{ matrix.build_type }}) and Python ${{ matrix.python_version }} integration test
-    runs-on: ubuntu-24.04
+    name: PostgreSQL ${{ matrix.psql_version }} (${{ matrix.build_type }}, ${{ matrix.arch || 'x86_64' }}) and Python ${{ matrix.python_version }} integration test
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
 
     steps:
       - name: Checkout source code
@@ -45,7 +52,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/postgresql
-          key: postgresql-${{ matrix.psql_version }}-${{ matrix.build_type }}-${{ hashFiles('.github/workflows/*') }}
+          key: postgresql-${{ matrix.psql_version }}-${{ matrix.build_type }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/*') }}
 
       - name: Build PostgreSQL
         if: steps.postgresql-cache.outputs.cache-hit != 'true'
@@ -125,9 +132,10 @@ jobs:
       fail-fast: false
       matrix:
         psql_version: ['15', '16', '17', '18', '19']
+        arch: ['x86_64', 'arm64']
 
-    name: PostgreSQL ${{ matrix.psql_version }} (PGDG package) integration test
-    runs-on: ubuntu-24.04
+    name: PostgreSQL ${{ matrix.psql_version }} (PGDG package, ${{ matrix.arch }}) integration test
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
 
     steps:
       - name: Checkout source code

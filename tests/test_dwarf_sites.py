@@ -11,9 +11,12 @@ from unittest import mock
 from elftools.elf.elffile import ELFFile
 
 from pg_lock_tracer.dwarf_sites import (
+    AARCH64,
+    X86_64,
     ArgLocation,
     DwarfSiteResolver,
     Site,
+    architecture_of,
     find_debug_info,
     location_from_operations,
     render_sites,
@@ -166,6 +169,83 @@ class LocationTests(unittest.TestCase):
         self.assertEqual("%rsi at the entry of 0x100", entry_value.describe())
 
 
+class Aarch64LocationTests(unittest.TestCase):
+    """
+    Locations with the DWARF register numbers of arm64 (x0 ... x30, sp)
+    """
+
+    def location(self, operations, function_entry=no_entry, frame_base=None):
+        return location_from_operations(operations, function_entry, frame_base, AARCH64)
+
+    def test_register(self):
+        location = self.location([("DW_OP_reg19", [])])
+        self.assertEqual(ArgLocation("register", register="regs[19]"), location)
+
+        location = self.location([("DW_OP_regx", [30])])
+        self.assertEqual(ArgLocation("register", register="regs[30]"), location)
+
+    def test_register_offset(self):
+        location = self.location([("DW_OP_breg31", [16])])
+        self.assertEqual(ArgLocation("memory", register="sp", offset=16), location)
+
+        location = self.location([("DW_OP_breg29", [-8]), ("DW_OP_stack_value", [])])
+        self.assertEqual(
+            ArgLocation("address", register="regs[29]", offset=-8), location
+        )
+
+    def test_entry_value(self):
+        operations = [
+            ("DW_OP_entry_value", [[("DW_OP_reg1", [])]]),
+            ("DW_OP_stack_value", []),
+        ]
+        location = self.location(operations, lambda: 0x1000)
+        self.assertEqual(
+            ArgLocation("entry_value", register="regs[1]", entry_address=0x1000),
+            location,
+        )
+
+    def test_unavailable(self):
+        """
+        SIMD registers (v0 ... v31 are DWARF registers 64 ... 95) and the
+        DWARF registers between sp and them are not supported
+        """
+        for operations in ([("DW_OP_regx", [64])], [("DW_OP_regx", [32])]):
+            self.assertEqual("unavailable", self.location(operations).kind)
+
+    def test_describe(self):
+        for location, description in (
+            (ArgLocation("register", register="regs[19]"), "x19"),
+            (ArgLocation("memory", register="sp", offset=16), "memory at sp+16"),
+            (ArgLocation("address", register="regs[29]", offset=-8), "x29-8"),
+        ):
+            self.assertEqual(description, location.describe(arch=AARCH64))
+
+        entry_value = ArgLocation(
+            "entry_value", register="regs[1]", entry_address=0x100
+        )
+        self.assertEqual(
+            "x1 at the entry of LockAcquireExtended",
+            entry_value.describe("LockAcquireExtended", AARCH64),
+        )
+
+
+class ArchitectureTests(unittest.TestCase):
+    def test_architecture_of(self):
+        """
+        The architecture is taken from the ELF header
+        """
+        self.assertIs(X86_64, architecture_of({"e_machine": "EM_X86_64"}))
+        self.assertIs(AARCH64, architecture_of({"e_machine": "EM_AARCH64"}))
+        self.assertIsNone(architecture_of({"e_machine": "EM_RISCV"}))
+
+    def test_unsupported_architecture(self):
+        """
+        The resolver refuses the debug information of other architectures
+        """
+        with self.assertRaises(ValueError):
+            DwarfSiteResolver({"e_machine": "EM_RISCV"})
+
+
 class RenderTests(unittest.TestCase):
     def test_shared_programs(self):
         """
@@ -246,11 +326,67 @@ class RenderTests(unittest.TestCase):
             "int lockmode = lockmode_entry ? (int)*lockmode_entry : (int)-1;", code
         )
 
+    def test_render_sites_aarch64(self):
+        """
+        On arm64, the registers are elements of ctx->regs, which must not
+        end up in the names of the entry value maps
+        """
+        entry_value = ArgLocation(
+            "entry_value", register="regs[1]", entry_address=0x100
+        )
+        site = Site(
+            "GrantLock",
+            0x200,
+            "inlined",
+            (
+                ("lock", "void *", ArgLocation("register", register="regs[19]")),
+                ("lockmode", "int", entry_value),
+                ("other", "u64", ArgLocation("memory", register="sp", offset=8)),
+            ),
+            arch=AARCH64,
+        )
 
-@unittest.skipUnless(
-    shutil.which("gcc") and platform.machine() == "x86_64", "needs gcc on x86_64"
-)
-class ResolverTests(unittest.TestCase):
+        code, probes = render_sites([(site, "handle_lock_grant")])
+
+        self.assertIn("BPF_HASH(entry_value_100_regs_1, u64, u64);", code)
+        self.assertIn("u64 value = ctx->regs[1];", code)
+        self.assertIn("void *lock = (void *)ctx->regs[19];", code)
+        self.assertIn("(void *)(ctx->sp + 8)", code)
+        self.assertListEqual(
+            [("entry_value_100_regs_1_save", 0x100), ("site_GrantLock_200", 0x200)],
+            probes,
+        )
+
+
+def toolchain(machine, triple):
+    """
+    The prefix of the compiler and binutils for an architecture: '' for the
+    native toolchain, the target triple for a cross toolchain (e.g.,
+    'aarch64-linux-gnu-'), or None if there is no toolchain
+    """
+    if platform.machine() == machine and shutil.which("gcc"):
+        return ""
+    if shutil.which(f"{triple}-gcc"):
+        return f"{triple}-"
+    return None
+
+
+class ResolverTestsMixin:
+    """
+    Tests of the resolver with binaries compiled for an architecture. The
+    debug information is read in Python, so the binaries of a cross
+    compiler can be resolved on any host.
+    """
+
+    # The prefix of the toolchain (see toolchain())
+    prefix = None
+
+    # The register of the first parameter in the calling convention
+    first_parameter = None
+
+    # The canonical frame address at the entry of a function
+    entry_cfa = None
+
     @classmethod
     def setUpClass(cls):
         cls.tmpdir = tempfile.TemporaryDirectory()
@@ -266,7 +402,7 @@ class ResolverTests(unittest.TestCase):
         binary = Path(cls.tmpdir.name) / name
         subprocess.run(
             [
-                "gcc",
+                f"{cls.prefix}gcc",
                 "-O2",
                 "-g",
                 "-Wl,--build-id",
@@ -295,7 +431,10 @@ class ResolverTests(unittest.TestCase):
 
         # The out-of-line copy gets the parameters via the calling convention
         out_of_line = next(site for site in sites if site.kind == "out_of_line")
-        self.assertEqual(ArgLocation("register", register="di"), out_of_line.args[0][2])
+        self.assertEqual(
+            ArgLocation("register", register=self.first_parameter),
+            out_of_line.args[0][2],
+        )
 
         # One inlined copy is called with the constant 7
         modes = [site.args[1][2] for site in sites if site.kind == "inlined"]
@@ -332,14 +471,15 @@ class ResolverTests(unittest.TestCase):
     def test_canonical_frame_address(self):
         """
         The canonical frame address from the call frame information, at the
-        entry of a function it is the stack pointer + 8 (the return address)
+        entry of a function it is the stack pointer (+ 8 for the return
+        address on x86_64)
         """
         resolver = DwarfSiteResolver(find_debug_info(self.binary))
         with self.binary.open("rb") as binary:
             symbols = ELFFile(binary).get_section_by_name(".symtab")
             main = symbols.get_symbol_by_name("main")[0]["st_value"]
 
-        self.assertEqual(("sp", 8), resolver.canonical_frame_address(main))
+        self.assertEqual(self.entry_cfa, resolver.canonical_frame_address(main))
         self.assertIsNone(resolver.canonical_frame_address(0))
 
         # The call frame information is read from the binary, if the debug
@@ -347,7 +487,7 @@ class ResolverTests(unittest.TestCase):
         stripped, debug_file = self.split_debug_info("cfa")
         with debug_file.open("rb") as debug:
             resolver = DwarfSiteResolver(ELFFile(debug), stripped)
-            self.assertEqual(("sp", 8), resolver.canonical_frame_address(main))
+            self.assertEqual(self.entry_cfa, resolver.canonical_frame_address(main))
 
     def test_unknown_function(self):
         """
@@ -362,7 +502,8 @@ class ResolverTests(unittest.TestCase):
         """
         stripped = Path(self.tmpdir.name) / "stripped"
         subprocess.run(
-            ["objcopy", "--strip-debug", str(self.binary), str(stripped)], check=True
+            [f"{self.prefix}objcopy", "--strip-debug", str(self.binary), str(stripped)],
+            check=True,
         )
         self.assertIsNone(find_debug_info(stripped))
 
@@ -376,11 +517,17 @@ class ResolverTests(unittest.TestCase):
         stripped = directory / "fixture"
         debug_file = directory / "fixture.debug"
         subprocess.run(
-            ["objcopy", "--only-keep-debug", str(self.binary), str(debug_file)],
+            [
+                f"{self.prefix}objcopy",
+                "--only-keep-debug",
+                str(self.binary),
+                str(debug_file),
+            ],
             check=True,
         )
         subprocess.run(
-            ["objcopy", "--strip-debug", str(self.binary), str(stripped)], check=True
+            [f"{self.prefix}objcopy", "--strip-debug", str(self.binary), str(stripped)],
+            check=True,
         )
         return stripped, debug_file
 
@@ -414,7 +561,11 @@ class ResolverTests(unittest.TestCase):
         """
         stripped, debug_file = self.split_debug_info("debuglink")
         subprocess.run(
-            ["objcopy", f"--add-gnu-debuglink={debug_file}", str(stripped)],
+            [
+                f"{self.prefix}objcopy",
+                f"--add-gnu-debuglink={debug_file}",
+                str(stripped),
+            ],
             check=True,
             cwd=debug_file.parent,
         )
@@ -463,3 +614,21 @@ class ResolverTests(unittest.TestCase):
         # The debug information is unusable without the supplementary file
         (directory / "common.debug").unlink()
         self.assertIsNone(find_debug_info(binaries[0]))
+
+
+@unittest.skipIf(
+    toolchain("x86_64", "x86_64-linux-gnu") is None, "needs gcc for x86_64"
+)
+class X86_64ResolverTests(ResolverTestsMixin, unittest.TestCase):
+    prefix = toolchain("x86_64", "x86_64-linux-gnu")
+    first_parameter = "di"
+    entry_cfa = ("sp", 8)
+
+
+@unittest.skipIf(
+    toolchain("aarch64", "aarch64-linux-gnu") is None, "needs gcc for aarch64"
+)
+class Aarch64ResolverTests(ResolverTestsMixin, unittest.TestCase):
+    prefix = toolchain("aarch64", "aarch64-linux-gnu")
+    first_parameter = "regs[0]"
+    entry_cfa = ("sp", 0)
