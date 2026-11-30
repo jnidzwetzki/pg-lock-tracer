@@ -180,6 +180,7 @@ Limitations:
 * Only x86_64 is supported.
 * Reading the debug information takes a few seconds at startup. The packages of the Linux distributions are built with link time optimization (LTO), which inlines functions across source files. For these packages, reading the debug information takes up to a minute, and several hundred inlined copies are probed (e.g., `table_close` alone is inlined at more than 600 places).
 * Parameters that are optimized out at an inlined copy are shown as `Unknown` (e.g., the lock mode).
+* Each inlined copy is probed at its entry address only. If the compiler duplicates the code of an inlined copy into several paths (e.g., when it creates versions of a loop), calls on the other paths are not traced.
 * The return of a function (`QUERY_END` for `exec_simple_query` and `LOCK_RELATION_OID_END` for `LockRelationOid`) is traced only on the function symbol, which includes symbols renamed by LTO (e.g., `exec_simple_query.lto_priv.0`). Returns from inlined copies of these functions are not traced. If a build inlines one of these functions completely, its return events are missing, and `pg_lock_tracer` prints a warning at startup.
 * Stack traces (`-s`) require frame pointers (`-fno-omit-frame-pointer`), which are omitted by many production builds.
 * If neither the function symbol nor debug information is available, `pg_lock_tracer` stops with an error that asks to install the debug symbols.

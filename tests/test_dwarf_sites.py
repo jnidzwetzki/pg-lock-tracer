@@ -308,6 +308,27 @@ class ResolverTests(unittest.TestCase):
         self.assertIn("caller_constant", callers)
         self.assertIsNone(out_of_line.caller)
 
+    def test_find_sites_lto(self):
+        """
+        Find the inlined copies in a build with link time optimization. The
+        compile units created by LTO have a base address of 0, and inlined
+        copies without DW_AT_entry_pc have a range list that sets its own
+        base address (DW_RLE_base_address), which must be used.
+        """
+        binary = self.compile("fixture_lto", "-flto")
+        resolver = DwarfSiteResolver(find_debug_info(binary))
+        sites = resolver.find_sites("grant", "fixture.c", GRANT_ARGS)
+
+        self.assertNotIn(0, [site.address for site in sites])
+
+        kinds = sorted(site.kind for site in sites)
+        self.assertListEqual(["inlined", "inlined", "out_of_line"], kinds)
+
+        # The copy called with the constant 7 (caller_constant, inlined into
+        # main by LTO) has no DW_AT_entry_pc, only a range list
+        modes = [site.args[1][2] for site in sites if site.kind == "inlined"]
+        self.assertIn(ArgLocation("constant", value=7), modes)
+
     def test_canonical_frame_address(self):
         """
         The canonical frame address from the call frame information, at the

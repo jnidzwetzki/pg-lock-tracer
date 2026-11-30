@@ -112,6 +112,7 @@ from elftools.dwarf.locationlists import (
     LocationExpr,
     LocationParser,
 )
+from elftools.dwarf.ranges import BaseAddressEntry as RangeBaseAddressEntry
 from elftools.elf.elffile import ELFFile
 
 # DWARF register numbers to the names of the pt_regs fields (x86_64)
@@ -494,6 +495,12 @@ class DwarfSiteResolver:
             )
             base = self._cu_base_address(cu)
             for entry in ranges:
+                # The range list can set its own base address, e.g., in the
+                # compile units created by LTO, whose base address is 0
+                if isinstance(entry, RangeBaseAddressEntry):
+                    base = entry.base_address
+                    continue
+
                 if hasattr(entry, "begin_offset"):
                     if getattr(entry, "is_absolute", False):
                         return entry.begin_offset
