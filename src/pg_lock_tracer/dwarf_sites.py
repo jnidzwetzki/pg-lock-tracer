@@ -34,14 +34,21 @@ information in three steps:
                                         function that contains the copy)
      DW_OP_entry_value(DW_OP_reg4);     value of %rsi at the entry of the
        DW_OP_stack_value                function that contains the copy
+     DW_OP_breg12 16; DW_OP_deref;      value in memory at *(%r12 + 16) + 8
+       DW_OP_plus_uconst 8              (an expression of several operations)
+     DW_AT_const_value 1                constant value 1 (instead of a
+                                        location)
 
    The frame base of DW_OP_fbreg is usually the canonical frame address
    (CFA, DW_OP_call_frame_cfa), which is a register + offset (e.g., %rbp +
    16) at each address. It is read from the call frame information
    (.eh_frame) of the binary.
 
-   All other locations (or parameters that are optimized out) are
-   reported as unavailable.
+   Expressions of several operations (registers, constants, arithmetic,
+   DW_OP_deref) are translated into a C expression, which reads memory with
+   bpf_probe_read_user() (see expression_operations()). All other locations
+   (e.g., DW_OP_piece or DW_OP_addr) and parameters that are optimized out
+   are reported as unavailable.
 
 3. render_sites() generates a BPF probe for each copy. The BPF program
    implements each probed function as a handler that receives the function
@@ -227,6 +234,10 @@ class ArgLocation:
       constant    - the value is the constant value
       entry_value - the value is the content of register at the entry of
                     the function at entry_address that contains the call site
+      expression  - the value is computed by the operations (a simplified
+                    DWARF expression, see expression_operations())
+      expression_memory - the value is stored in memory at the address that
+                    is computed by the operations
       unavailable - the value is optimized out
     """
 
@@ -235,6 +246,7 @@ class ArgLocation:
     offset: int = 0
     value: int = 0
     entry_address: int = 0
+    operations: tuple = ()
 
     def describe(self, caller=None, arch=X86_64):
         """
@@ -252,6 +264,10 @@ class ArgLocation:
             return f"constant {self.value}"
         if self.kind == "entry_value":
             return f"{register} at the entry of {caller or hex(self.entry_address)}"
+        if self.kind == "expression":
+            return expression_description(self.operations, arch)
+        if self.kind == "expression_memory":
+            return f"memory at {expression_description(self.operations, arch)}"
         return "optimized out"
 
 
@@ -604,7 +620,13 @@ class DwarfSiteResolver:
         """
         The location of the parameter at the address
         """
-        if param_die is None or "DW_AT_location" not in param_die.attributes:
+        if param_die is None:
+            return ArgLocation("unavailable")
+
+        # A parameter with a constant value (at all addresses of the copy)
+        if "DW_AT_location" not in param_die.attributes:
+            if "DW_AT_const_value" in param_die.attributes:
+                return constant_location(param_die.attributes["DW_AT_const_value"])
             return ArgLocation("unavailable")
 
         location = self.location_parser.parse_from_attribute(
@@ -741,6 +763,25 @@ class DwarfSiteResolver:
         return None
 
 
+def constant_location(attribute):
+    """
+    The location of a parameter with a DW_AT_const_value attribute: an
+    integer constant (DW_FORM_data*, DW_FORM_sdata, DW_FORM_udata) or the
+    bytes of the value (DW_FORM_block*), e.g., for a parameter that is a
+    compile-time constant at an inlined copy
+    """
+    value = attribute.value
+    if isinstance(value, int):
+        return ArgLocation("constant", value=value)
+
+    if isinstance(value, (list, bytes)) and 0 < len(value) <= 8:
+        return ArgLocation(
+            "constant", value=int.from_bytes(bytes(value), "little", signed=True)
+        )
+
+    return ArgLocation("unavailable")
+
+
 def _containing_function(die):
     """
     The DIE of the concrete function that contains the DIE
@@ -842,11 +883,29 @@ def location_from_operations(operations, function_entry, frame_base=None, arch=X
     if stack_value:
         ops = ops[:-1]
 
-    if len(ops) != 1:
-        return ArgLocation("unavailable")
+    if len(ops) == 1:
+        location = _single_operation_location(
+            *ops[0], stack_value, function_entry, frame_base, arch
+        )
+        if location is not None:
+            return location
 
-    name, args = ops[0]
+    # Expressions of several operations (e.g., a value read via a pointer)
+    expression = expression_operations(ops, frame_base, arch)
+    if expression is not None:
+        kind = "expression" if stack_value else "expression_memory"
+        return ArgLocation(kind, operations=expression)
 
+    return ArgLocation("unavailable")
+
+
+def _single_operation_location(
+    name, args, stack_value, function_entry, frame_base, arch
+):
+    """
+    The location of an expression that consists of one operation (and an
+    optional DW_OP_stack_value), or None if it is not supported
+    """
     # Register: DW_OP_reg0 ... DW_OP_reg31, DW_OP_regx
     register = _register_name(name, args, "DW_OP_reg", arch)
     if register and not stack_value:
@@ -888,7 +947,210 @@ def location_from_operations(operations, function_entry, frame_base=None, arch=X
                     "entry_value", register=register, entry_address=entry_address
                 )
 
-    return ArgLocation("unavailable")
+    return None
+
+
+# Binary operations of DWARF expressions and their C operators. All values
+# are unsigned 64 bit integers, DW_OP_shra is an arithmetic shift.
+BINARY_OPERATIONS = {
+    "DW_OP_plus": "+",
+    "DW_OP_minus": "-",
+    "DW_OP_mul": "*",
+    "DW_OP_and": "&",
+    "DW_OP_or": "|",
+    "DW_OP_xor": "^",
+    "DW_OP_shl": "<<",
+    "DW_OP_shr": ">>",
+    "DW_OP_shra": ">>",
+}
+
+UNARY_OPERATIONS = {"DW_OP_neg": "-", "DW_OP_not": "~"}
+
+# Operations that only rearrange the stack, as (values popped, indices of
+# the popped values pushed again, bottom first)
+STACK_OPERATIONS = {
+    "DW_OP_dup": (1, (0, 0)),
+    "DW_OP_drop": (1, ()),
+    "DW_OP_swap": (2, (1, 0)),
+    "DW_OP_over": (2, (0, 1, 0)),
+}
+
+
+def expression_operations(ops, frame_base, arch):
+    """
+    Translate the operations of a DWARF expression (without a trailing
+    DW_OP_stack_value) that computes a value from registers, constants, and
+    memory into a tuple of simplified operations:
+
+      ("register", member, offset)  push the register + offset
+      ("constant", value)           push the constant
+      ("binary", name)              pop b and a, push a <op> b
+      ("unary", name)               pop a, push <op> a
+      ("deref", size)               pop an address, push the size bytes
+                                    stored there
+      ("stack", name)               rearrange the stack (DW_OP_dup, ...)
+
+    Returns None if an operation is not supported (e.g., DW_OP_piece, or a
+    SIMD register) or the expression is not valid.
+    """
+    expression = []
+
+    for name, args in ops:
+        simplified = _simplify_operation(name, args, frame_base, arch)
+        if simplified is None:
+            return None
+        expression += simplified
+
+    expression = tuple(expression)
+
+    # Check the stack depth, an expression has a value on top of the stack
+    def stub(*_args):
+        return ""
+
+    if not expression or _evaluate(expression, stub, stub, stub) is None:
+        return None
+
+    return expression
+
+
+def _simplify_operation(name, args, frame_base, arch):
+    """
+    The simplified operations of a DWARF operation (see
+    expression_operations()), or None if it is not supported
+    """
+    if name.startswith("DW_OP_breg") or name == "DW_OP_fbreg":
+        base = _base_register(name, args, frame_base, arch)
+        return None if base is None else [("register", *base)]
+    if name.startswith("DW_OP_lit") and name[9:].isdigit():
+        return [("constant", int(name[9:]))]
+    if name in CONSTANT_OPERATIONS:
+        return [("constant", args[0])]
+    if name == "DW_OP_plus_uconst":
+        return [("constant", args[0]), ("binary", "DW_OP_plus")]
+    if name == "DW_OP_deref":
+        return [("deref", 8)]
+    if name == "DW_OP_deref_size":
+        return [("deref", args[0])] if args[0] in (1, 2, 4, 8) else None
+
+    for kind, names in (
+        ("binary", BINARY_OPERATIONS),
+        ("unary", UNARY_OPERATIONS),
+        ("stack", STACK_OPERATIONS),
+    ):
+        if name in names:
+            return [(kind, name)]
+
+    return None
+
+
+def _base_register(name, args, frame_base, arch):
+    """
+    The (register, offset) of a DW_OP_bregN/DW_OP_bregx or DW_OP_fbreg
+    operation, or None if the register or the frame base is unknown
+    """
+    if name == "DW_OP_fbreg":
+        base = frame_base() if frame_base is not None else None
+        return None if base is None else (base[0], base[1] + args[0])
+
+    register = _register_name(name, args, "DW_OP_breg", arch)
+    return None if register is None else (register, args[-1])
+
+
+def _evaluate(expression, register, deref, constant, signed_shift=None):
+    """
+    Evaluate a simplified expression (see expression_operations()) on a
+    stack of strings, which is used to generate the C code and the
+    description of the expression. register(member, offset), deref(size,
+    address), and constant(value) return the strings of these operations,
+    signed_shift(a, b) the string of an arithmetic shift. Returns the string
+    on top of the stack, or None if the stack underflows.
+    """
+    stack = []
+
+    for kind, *args in expression:
+        # The number of values the operation pops
+        popped = {"deref": 1, "unary": 1, "binary": 2}.get(kind, 0)
+        if kind == "stack":
+            popped = STACK_OPERATIONS[args[0]][0]
+        if len(stack) < popped:
+            return None
+
+        if kind == "register":
+            stack.append(register(*args))
+        elif kind == "constant":
+            stack.append(constant(args[0]))
+        elif kind == "deref":
+            stack.append(deref(args[0], stack.pop()))
+        elif kind == "unary":
+            stack.append(f"({UNARY_OPERATIONS[args[0]]}{stack.pop()})")
+        elif kind == "binary":
+            b, a = stack.pop(), stack.pop()
+            if args[0] == "DW_OP_shra" and signed_shift is not None:
+                stack.append(signed_shift(a, b))
+            else:
+                stack.append(f"({a} {BINARY_OPERATIONS[args[0]]} {b})")
+        else:
+            values = stack[len(stack) - popped :]
+            del stack[len(stack) - popped :]
+            stack.extend(values[index] for index in STACK_OPERATIONS[args[0]][1])
+
+    return stack[-1] if stack else None
+
+
+def expression_c_code(expression):
+    """
+    The C expression (an u64 value) of a simplified DWARF expression. Memory
+    is read with the dwarf_deref_N() functions (see DEREF_FUNCTIONS).
+    """
+
+    def register(member, offset):
+        if offset:
+            return f"((u64)ctx->{member} + {_c_constant(offset)})"
+        return f"(u64)ctx->{member}"
+
+    return _evaluate(
+        expression,
+        register,
+        lambda size, address: f"dwarf_deref_{size}({address})",
+        _c_constant,
+        lambda a, b: f"(u64)((s64){a} >> {b})",
+    )
+
+
+def expression_description(expression, arch):
+    """
+    A human readable description of a simplified DWARF expression, e.g.,
+    '*(%r12+16) + 8'
+    """
+
+    def register(member, offset):
+        name = arch.display(member)
+        return f"{name}{offset:+d}" if offset else name
+
+    def deref(size, address):
+        address = address[1:-1] if address.startswith("(") else address
+        return f"*({address})" if size == 8 else f"*u{size * 8}({address})"
+
+    description = _evaluate(expression, register, deref, str)
+    return description[1:-1] if description.startswith("(") else description
+
+
+def _c_constant(value):
+    """
+    A constant as an u64 C literal
+    """
+    return f"{value}ULL" if value >= 0 else f"(u64)({value}LL)"
+
+
+# Read memory for DWARF expressions (zero on failure)
+DEREF_FUNCTIONS = "".join(
+    f"static __always_inline u64 dwarf_deref_{size}(u64 address) {{\n"
+    f"  u{size * 8} value = 0;\n"
+    "  bpf_probe_read_user(&value, sizeof(value), (void *)address);\n"
+    "  return value;\n"
+    "}\n\n"
+    for size in (1, 2, 4, 8)
+)
 
 
 def _register_name(name, args, prefix, arch):
@@ -968,11 +1230,15 @@ def render_sites(sites):
                     f"  {declaration} = {name}_entry ? "
                     f"({ctype})*{name}_entry : ({ctype}){default};\n"
                 )
-            elif location.kind == "memory":
+            elif location.kind in ("memory", "expression_memory"):
+                if location.kind == "memory":
+                    address = f"ctx->{location.register} + {location.offset}"
+                else:
+                    address = expression_c_code(location.operations)
                 prologue.append(
                     f"  {declaration} = 0;\n"
                     f"  bpf_probe_read_user(&{name}, sizeof({name}), "
-                    f"(void *)(ctx->{location.register} + {location.offset}));\n"
+                    f"(void *)({address}));\n"
                 )
             else:
                 prologue.append(f"  {declaration} = {_value(ctype, location)};\n")
@@ -990,6 +1256,15 @@ def render_sites(sites):
             code.append(f"int {functions[body]}(struct pt_regs *ctx) {{\n{body}}}\n")
 
         probes.append((functions[body], site.address))
+
+    # The functions to read memory in DWARF expressions
+    if any(
+        operation[0] == "deref"
+        for site, _ in sites
+        for _, _, location in site.args
+        for operation in location.operations
+    ):
+        code.insert(0, DEREF_FUNCTIONS)
 
     return "\n".join(code), probes
 
@@ -1010,8 +1285,8 @@ def _declaration(ctype, name):
 
 def _value(ctype, location):
     """
-    The C expression of a parameter that is a register, an address, or a
-    constant
+    The C expression of a parameter that is a register, an address, a
+    constant, or computed by an expression
     """
     if location.kind == "register":
         return f"({ctype})ctx->{location.register}"
@@ -1019,6 +1294,8 @@ def _value(ctype, location):
         return f"({ctype})(ctx->{location.register} + {location.offset})"
     if location.kind == "constant":
         return f"({ctype}){location.value}"
+    if location.kind == "expression":
+        return f"({ctype}){expression_c_code(location.operations)}"
     return f"({ctype}){UNAVAILABLE_VALUES.get(ctype, UNAVAILABLE_DEFAULT)}"
 
 

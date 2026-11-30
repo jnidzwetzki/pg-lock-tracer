@@ -17,6 +17,8 @@ from pg_lock_tracer.dwarf_sites import (
     DwarfSiteResolver,
     Site,
     architecture_of,
+    constant_location,
+    expression_c_code,
     find_debug_info,
     location_from_operations,
     render_sites,
@@ -229,6 +231,256 @@ class Aarch64LocationTests(unittest.TestCase):
         )
 
 
+# A location from the PGDG packages of PostgreSQL 17 (relation of an inlined
+# copy of sequence_close): an element of an array that is read via a pointer,
+# relation = *(*(*(r12 + 16) + (s32)rbx * 8) + 8)
+ARRAY_ELEMENT = [
+    ("DW_OP_breg3", [0]),
+    ("DW_OP_const1u", [32]),
+    ("DW_OP_shl", []),
+    ("DW_OP_const1u", [32]),
+    ("DW_OP_shra", []),
+    ("DW_OP_lit3", []),
+    ("DW_OP_shl", []),
+    ("DW_OP_breg12", [16]),
+    ("DW_OP_deref", []),
+    ("DW_OP_plus", []),
+    ("DW_OP_deref", []),
+    ("DW_OP_plus_uconst", [8]),
+]
+
+
+class ExpressionTests(unittest.TestCase):
+    """
+    Locations that are computed by DWARF expressions of several operations
+    """
+
+    def test_memory_expression(self):
+        """
+        An expression without DW_OP_stack_value computes the address of the
+        value
+        """
+        location = location_from_operations(ARRAY_ELEMENT, no_entry)
+
+        self.assertEqual("expression_memory", location.kind)
+        self.assertEqual(
+            "memory at *((((%rbx << 32) >> 32) << 3) + *(%r12+16)) + 8",
+            location.describe(),
+        )
+
+    def test_value_expression(self):
+        """
+        An expression with DW_OP_stack_value computes the value
+        """
+        location = location_from_operations(
+            [
+                ("DW_OP_breg5", [0]),
+                ("DW_OP_deref_size", [4]),
+                ("DW_OP_lit1", []),
+                ("DW_OP_minus", []),
+                ("DW_OP_stack_value", []),
+            ],
+            no_entry,
+        )
+
+        self.assertEqual("expression", location.kind)
+        self.assertEqual(
+            (
+                ("register", "di", 0),
+                ("deref", 4),
+                ("constant", 1),
+                ("binary", "DW_OP_minus"),
+            ),
+            location.operations,
+        )
+        self.assertEqual("*u32(%rdi) - 1", location.describe())
+
+    def test_frame_base(self):
+        """
+        DW_OP_fbreg in an expression is relative to the frame base
+        """
+        location = location_from_operations(
+            [("DW_OP_fbreg", [-528]), ("DW_OP_deref", []), ("DW_OP_plus_uconst", [72])],
+            no_entry,
+            lambda: ("bp", 16),
+        )
+        self.assertEqual("memory at *(%rbp-512) + 72", location.describe())
+
+        # Unknown frame base
+        location = location_from_operations(
+            [("DW_OP_fbreg", [-528]), ("DW_OP_deref", [])], no_entry, lambda: None
+        )
+        self.assertEqual("unavailable", location.kind)
+
+    def test_stack_operations(self):
+        """
+        Operations that rearrange the stack
+        """
+        location = location_from_operations(
+            [
+                ("DW_OP_breg3", [0]),
+                ("DW_OP_lit2", []),
+                ("DW_OP_swap", []),
+                ("DW_OP_over", []),
+                ("DW_OP_minus", []),
+                ("DW_OP_mul", []),
+                ("DW_OP_dup", []),
+                ("DW_OP_drop", []),
+                ("DW_OP_stack_value", []),
+            ],
+            no_entry,
+        )
+        # 2 * (%rbx - 2)
+        self.assertEqual("2 * (%rbx - 2)", location.describe())
+
+    def test_aarch64(self):
+        location = location_from_operations(
+            [
+                ("DW_OP_breg19", [8]),
+                ("DW_OP_deref", []),
+                ("DW_OP_breg31", [0]),
+                ("DW_OP_plus", []),
+            ],
+            no_entry,
+            arch=AARCH64,
+        )
+        self.assertEqual("memory at *(x19+8) + sp", location.describe(arch=AARCH64))
+        self.assertIn("ctx->regs[19]", expression_c_code(location.operations))
+
+    def test_unsupported(self):
+        """
+        Expressions with unsupported operations or a stack underflow
+        """
+        for operations in (
+            [("DW_OP_plus", [])],
+            [("DW_OP_lit1", []), ("DW_OP_plus", []), ("DW_OP_stack_value", [])],
+            [("DW_OP_breg3", [0]), ("DW_OP_deref_size", [3])],
+            [("DW_OP_breg3", [0]), ("DW_OP_piece", [4])],
+            [("DW_OP_addr", [0x1000]), ("DW_OP_deref", [])],
+            [("DW_OP_bregx", [64, 0]), ("DW_OP_deref", [])],
+        ):
+            location = location_from_operations(operations, no_entry)
+            self.assertEqual("unavailable", location.kind, operations)
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+class ExpressionCodeTests(unittest.TestCase):
+    """
+    Compile the generated C code of expressions with a stand-in for pt_regs
+    and the memory reads, and check the values they compute
+    """
+
+    PROGRAM = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint64_t u64;
+typedef int64_t s64;
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+
+#define DEREF(size, type)                                                 \\
+  static u64 dwarf_deref_##size(u64 address) {                          \\
+    type value;                                                         \\
+    memcpy(&value, (void *)(uintptr_t)address, sizeof(value));          \\
+    return value;                                                       \\
+  }
+DEREF(1, u8)
+DEREF(2, u16)
+DEREF(4, u32)
+DEREF(8, u64)
+
+struct regs { u64 bx, r12, di; };
+
+int main(void) {
+  struct { u64 relation; long relid; } record = {0, 1234};
+  void *array[4] = {0, 0, &record, 0};
+  struct { u64 pad[2]; void **array; } holder = {{0, 0}, array};
+  u32 counter = 42;
+
+  struct regs registers;
+  struct regs *ctx = &registers;
+  /* index 2 in the lower 32 bits, garbage in the upper ones */
+  registers.bx = 0xdeadbeef00000002ULL;
+  registers.r12 = (u64)(uintptr_t)&holder;
+  registers.di = (u64)(uintptr_t)&counter;
+
+  long relid = 0;
+  memcpy(&relid, (void *)(uintptr_t)(__ADDRESS__), sizeof(relid));
+  printf("%ld\\n", relid);
+
+  int value = (int)__VALUE__;
+  printf("%d\\n", value);
+
+  /* A negative index (-2 in the lower 32 bits) with the arithmetic shift */
+  registers.bx = 0x00000000fffffffeULL;
+  printf("%lld\\n", (long long)(s64)(__INDEX__));
+  return 0;
+}
+"""
+
+    def test_generated_code(self):
+        address = expression_c_code(
+            location_from_operations(ARRAY_ELEMENT, no_entry).operations
+        )
+        value = expression_c_code(
+            location_from_operations(
+                [
+                    ("DW_OP_breg5", [0]),
+                    ("DW_OP_deref_size", [4]),
+                    ("DW_OP_lit1", []),
+                    ("DW_OP_minus", []),
+                    ("DW_OP_stack_value", []),
+                ],
+                no_entry,
+            ).operations
+        )
+        # The index part of the array element: (s32)rbx << 3
+        index = expression_c_code(
+            location_from_operations(ARRAY_ELEMENT[:7], no_entry).operations
+        )
+
+        program = (
+            self.PROGRAM.replace("__ADDRESS__", address)
+            .replace("__VALUE__", value)
+            .replace("__INDEX__", index)
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "expression.c"
+            binary = Path(directory) / "expression"
+            source.write_text(program)
+            subprocess.run(["gcc", "-O0", "-o", str(binary), str(source)], check=True)
+            output = subprocess.run(
+                [str(binary)], check=True, capture_output=True, text=True
+            ).stdout.split()
+
+        # relid of the record, the counter - 1, and -2 * 8
+        self.assertListEqual(["1234", "41", "-16"], output)
+
+
+class ConstantValueTests(unittest.TestCase):
+    """
+    Parameters with a DW_AT_const_value attribute (and no location)
+    """
+
+    def test_constant_value(self):
+        attribute = mock.Mock(value=7)
+        self.assertEqual(ArgLocation("constant", value=7), constant_location(attribute))
+
+        # DW_FORM_block: the bytes of the value
+        attribute = mock.Mock(value=[0xFE, 0xFF, 0xFF, 0xFF])
+        self.assertEqual(
+            ArgLocation("constant", value=-2), constant_location(attribute)
+        )
+
+        # Too large for a parameter of the probed functions
+        attribute = mock.Mock(value=list(range(16)))
+        self.assertEqual("unavailable", constant_location(attribute).kind)
+
+
 class ArchitectureTests(unittest.TestCase):
     def test_architecture_of(self):
         """
@@ -325,6 +577,35 @@ class RenderTests(unittest.TestCase):
         self.assertIn(
             "int lockmode = lockmode_entry ? (int)*lockmode_entry : (int)-1;", code
         )
+
+    def test_render_expressions(self):
+        """
+        Parameters computed by expressions, with the functions to read memory
+        """
+        location = location_from_operations(ARRAY_ELEMENT, no_entry)
+        site = Site(
+            "sequence_close",
+            0x200,
+            "inlined",
+            (
+                ("relation", "void *", location),
+                ("lockmode", "int", ArgLocation("constant", value=1)),
+            ),
+        )
+
+        code, _ = render_sites([(site, "handle_table_close")])
+
+        self.assertEqual(1, code.count("static __always_inline u64 dwarf_deref_8("))
+        self.assertIn(
+            "bpf_probe_read_user(&relation, sizeof(relation), (void *)((dwarf_deref_8(",
+            code,
+        )
+
+        # No functions to read memory without expressions that need them
+        code, _ = render_sites(
+            [(Site("x", 0x300, "inlined", (site.args[1],)), "handle_x")]
+        )
+        self.assertNotIn("dwarf_deref", code)
 
     def test_render_sites_aarch64(self):
         """
