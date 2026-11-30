@@ -30,6 +30,14 @@ class Probe(NamedTuple):
     find the inlined call sites of the function in the DWARF debug information.
     The trace_event is the event type of the tracer (e.g., for filtering), if
     any.
+
+    merged_functions lists (function, source file) of functions whose body
+    is identical to the probed function. GCC merges such functions (identical
+    code folding, -fipa-icf, enabled by -O2), especially with link time
+    optimization: the calls of the probed function then become calls (or
+    inlined copies) of the other function, and the debug information has no
+    copies of the probed function. In this case, the copies of the merged
+    functions are probed instead (see find_probe_sites()).
     """
 
     trace_event: IntEnum | None
@@ -38,10 +46,35 @@ class Probe(NamedTuple):
     on_enter: bool = True
     source_file: str | None = None
     args: tuple[tuple[str, str], ...] = ()
+    merged_functions: tuple[tuple[str, str], ...] = ()
 
     @property
     def handler(self):
         return "handle_" + self.bpf_fn.removeprefix("bpf_")
+
+
+def find_probe_sites(resolver, probe):
+    """
+    The copies of a probed function in the DWARF debug information. If the
+    debug information has no copy of the function itself, it was probably
+    merged with an identical function (see Probe.merged_functions), whose
+    copies are returned instead. Returns the copies and the names of the
+    merged functions they are copies of (empty if they are copies of the
+    function itself).
+    """
+    sites = resolver.find_sites(probe.function, probe.source_file, probe.args)
+    if sites:
+        return sites, ()
+
+    merged_sites = []
+    merged = []
+    for function, source_file in probe.merged_functions:
+        copies = resolver.find_sites(function, source_file, probe.args)
+        if copies:
+            merged_sites.extend(copies)
+            merged.append(function)
+
+    return merged_sites, tuple(merged)
 
 
 class ProbeSites:
@@ -134,19 +167,33 @@ class ProbeSites:
                 )
             resolver = DwarfSiteResolver(debug_info, self.path)
 
+        self.site_functions = {}
+
         for probe in entry_probes:
             symbol_addresses = symbols[probe.function]
 
             probe_sites = []
+            merged = ()
             if debug_info is not None:
-                covered = symbol_addresses | self.partial_copies(probe.function)
+                all_sites, merged = find_probe_sites(resolver, probe)
+
+                covered = set(symbol_addresses)
+                for function in (probe.function, *merged):
+                    covered |= self.partial_copies(function)
+
                 probe_sites = [
-                    site
-                    for site in resolver.find_sites(
-                        probe.function, probe.source_file, probe.args
-                    )
-                    if site.address not in covered
+                    site for site in all_sites if site.address not in covered
                 ]
+
+                # Every function with code has a copy in the debug
+                # information, unless it was merged with another function
+                if not all_sites and symbol_addresses:
+                    print(
+                        f"===> Warning: {probe.function} has no copies in the "
+                        "debug information (probably merged with an identical "
+                        "function by the compiler), only calls of its symbol "
+                        "are traced"
+                    )
 
             if not symbol_addresses and not probe_sites:
                 if debug_info is None:
@@ -167,12 +214,16 @@ class ProbeSites:
                     probe, symbol_addresses, probe_sites, debug_info is not None
                 )
             elif probe_sites:
-                ProbeSites.print_call_sites(probe, symbol_addresses, probe_sites)
+                ProbeSites.print_call_sites(
+                    probe, symbol_addresses, probe_sites, merged
+                )
 
             sites.extend((site, probe.handler) for site in probe_sites)
+            self.site_functions.update(
+                (site.address, probe.function) for site in probe_sites
+            )
 
         site_probes, self.site_probes = render_sites(sites)
-        self.site_functions = {site.address: site.function for site, _ in sites}
         return site_probes
 
     def partial_copies(self, function):
@@ -192,10 +243,11 @@ class ProbeSites:
         }
 
     @staticmethod
-    def print_call_sites(probe, symbol_addresses, sites):
+    def print_call_sites(probe, symbol_addresses, sites, merged=()):
         """
         Print a summary of how a function is probed, e.g., 'GrantLock: probed
-        on its symbol and at 5 inlined copies'
+        on its symbol and at 5 inlined copies'. merged are the names of the
+        functions the copies belong to, if the function was merged with them.
         """
         unavailable = {}
         for site in sites:
@@ -205,6 +257,11 @@ class ProbeSites:
         # Copies are inlined copies or clones (e.g., GrantLock.isra.0)
         inlined = "inlined " if all(site.kind == "inlined" for site in sites) else ""
         copies = f"{len(sites)} {inlined}{_plural(len(sites), 'copy', 'copies')}"
+        if merged:
+            copies += (
+                f" of {', '.join(merged)} (merged with {probe.function} "
+                "by the compiler)"
+            )
 
         if symbol_addresses:
             summary = f"===> {probe.function}: probed on its symbol and at {copies}"
@@ -240,14 +297,17 @@ class ProbeSites:
             print("  no symbol, the function is completely inlined")
 
         for site in sites:
+            copy = "inlined copy" if site.kind == "inlined" else "copy"
+
+            # A copy of a function that was merged with the probed function
+            if site.function != probe.function:
+                copy += f" of {site.function}"
+
             if site.kind == "inlined":
-                copy = (
-                    f"inlined copy in {site.caller}" if site.caller else "inlined copy"
-                )
+                if site.caller:
+                    copy += f" in {site.caller}"
                 if site.via:
                     copy += f" (via {', '.join(site.via)})"
-            else:
-                copy = "copy"
 
             details = ", ".join(
                 f"{name} from {location.describe(site.caller, site.arch)}"

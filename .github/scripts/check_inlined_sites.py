@@ -11,6 +11,7 @@ import sys
 from pg_lock_tracer.dwarf_sites import DwarfSiteResolver, find_debug_info
 from pg_lock_tracer.pg_lock_tracer import PROBES
 from pg_lock_tracer.pg_spinlock_delay_tracer import PROBES as SPINLOCK_PROBES
+from pg_lock_tracer.probes import find_probe_sites
 
 debug_info = find_debug_info(sys.argv[1])
 
@@ -24,7 +25,11 @@ for probe in PROBES + SPINLOCK_PROBES:
     if not probe.on_enter:
         continue
 
-    for site in resolver.find_sites(probe.function, probe.source_file, probe.args):
+    sites, merged = find_probe_sites(resolver, probe)
+    if merged:
+        print(f"{probe.function:30} merged with {', '.join(merged)}")
+
+    for site in sites:
         unavailable = ", ".join(site.unavailable_args) or "-"
         print(
             f"{probe.function:30} {site.kind:12} {site.address:#x} "

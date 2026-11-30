@@ -137,6 +137,10 @@ PROBES = [
         "bpf_table_close",
         source_file="table.c",
         args=(("relation", "void *"), ("lockmode", "int")),
+        # Since PostgreSQL 17, sequence_close has the same body (both only
+        # call relation_close). With LTO, GCC merges them, and the calls of
+        # table_close become inlined copies of sequence_close.
+        merged_functions=(("sequence_close", "sequence.c"),),
     ),
     # Lock probes
     Probe(

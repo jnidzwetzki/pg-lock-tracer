@@ -257,3 +257,164 @@ class CallSiteTests(unittest.TestCase):
             with mock.patch("builtins.print") as output:
                 ProbeSites.print_call_sites(PROBES[0], symbols, sites)
             output.assert_called_once_with(summary)
+
+
+TABLE_CLOSE = Probe(
+    None,
+    "table_close",
+    "bpf_table_close",
+    source_file="table.c",
+    args=(("relation", "void *"), ("lockmode", "int")),
+    merged_functions=(("sequence_close", "sequence.c"),),
+)
+
+
+def copy_of(function, address, kind="inlined"):
+    return Site(
+        function,
+        address,
+        kind,
+        (
+            ("relation", "void *", ArgLocation("register", register="di")),
+            ("lockmode", "int", ArgLocation("register", register="si")),
+        ),
+        caller="heap_drop_with_catalog" if kind == "inlined" else None,
+    )
+
+
+class MergedFunctionTests(unittest.TestCase):
+    """
+    Functions with identical bodies that the compiler merged (e.g.,
+    table_close and sequence_close in PostgreSQL 17 with LTO)
+    """
+
+    def resolve(self, copies, symbols=(0x100,), debug_info=True, verbose=False):
+        """
+        Resolve the table_close probe with the given symbol addresses of
+        table_close and the DWARF copies of the functions (function name ->
+        sites)
+        """
+        tracer = ProbeSites("/bin/postgres", verbose=verbose)
+        resolver = mock.Mock()
+        resolver.find_sites.side_effect = lambda function, _source, _args: list(
+            copies.get(function, [])
+        )
+
+        def symbol_addresses(_path, regex):
+            if re.match(regex, "table_close"):
+                return [(b"table_close", address) for address in symbols]
+            return []
+
+        module = "pg_lock_tracer.probes"
+        with (
+            mock.patch(
+                f"{module}.find_debug_info",
+                return_value=object() if debug_info else None,
+            ),
+            mock.patch(f"{module}.DwarfSiteResolver", return_value=resolver),
+            mock.patch(
+                f"{module}.BPF.get_user_functions_and_addresses",
+                side_effect=symbol_addresses,
+            ),
+            mock.patch("builtins.print") as output,
+        ):
+            code = tracer.resolve([TABLE_CLOSE])
+
+        # Without the progress message
+        tracer.printed = [
+            call.args[0]
+            for call in output.call_args_list
+            if not call.args[0].startswith("===> Searching")
+        ]
+        tracer.resolver = resolver
+        return tracer, code
+
+    def test_merged_copies(self):
+        """
+        Without copies of table_close in the debug information, the copies of
+        sequence_close are probed (including its out-of-line copy, which has
+        its own symbol)
+        """
+        tracer, code = self.resolve(
+            {
+                "sequence_close": [
+                    copy_of("sequence_close", 0x200),
+                    copy_of("sequence_close", 0x300, "out_of_line"),
+                ]
+            }
+        )
+
+        # Both copies read the parameters from the same registers and share
+        # one BPF function
+        self.assertListEqual(
+            [("site_sequence_close_200", 0x200), ("site_sequence_close_200", 0x300)],
+            tracer.site_probes,
+        )
+        self.assertIn("handle_table_close(ctx, relation, lockmode);", code)
+        self.assertDictEqual(
+            {0x200: "table_close", 0x300: "table_close"}, tracer.site_functions
+        )
+        self.assertListEqual(
+            [
+                "===> table_close: probed on its symbol and at 2 copies of "
+                "sequence_close (merged with table_close by the compiler)"
+            ],
+            tracer.printed,
+        )
+
+    def test_own_copies(self):
+        """
+        If table_close has copies in the debug information (no merge, e.g., a
+        debug build), sequence_close is not probed
+        """
+        tracer, _ = self.resolve(
+            {
+                "table_close": [copy_of("table_close", 0x100, "out_of_line")],
+                "sequence_close": [copy_of("sequence_close", 0x200)],
+            }
+        )
+
+        self.assertListEqual([], tracer.site_probes)
+        searched = [call.args[0] for call in tracer.resolver.find_sites.call_args_list]
+        self.assertListEqual(["table_close"], searched)
+        self.assertListEqual([], tracer.printed)
+
+    def test_no_copies(self):
+        """
+        A function with a symbol but no copies in the debug information was
+        probably merged with a function that is not known, which is reported
+        """
+        tracer, _ = self.resolve({})
+
+        self.assertListEqual([], tracer.site_probes)
+        self.assertEqual(1, len(tracer.printed))
+        self.assertIn("table_close has no copies in the debug", tracer.printed[0])
+
+        # Without debug information, nothing is known about the copies
+        tracer, _ = self.resolve({}, debug_info=False)
+        self.assertFalse(any("Warning" in line for line in tracer.printed))
+
+    def test_probe_details(self):
+        """
+        The verbose output names the function the copies belong to
+        """
+        tracer, _ = self.resolve(
+            {
+                "sequence_close": [
+                    copy_of("sequence_close", 0x200),
+                    copy_of("sequence_close", 0x300, "out_of_line"),
+                ]
+            },
+            verbose=True,
+        )
+
+        self.assertIn(
+            "  probe on the inlined copy of sequence_close in heap_drop_with_catalog "
+            "at 0x200: relation from %rdi, lockmode from %rsi",
+            tracer.printed,
+        )
+        self.assertIn(
+            "  probe on the copy of sequence_close at 0x300: "
+            "relation from %rdi, lockmode from %rsi",
+            tracer.printed,
+        )
