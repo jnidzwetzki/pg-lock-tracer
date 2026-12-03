@@ -7,10 +7,8 @@
 import argparse
 import sys
 
-from bcc import BPF
-
 from pg_lock_tracer import __version__
-from pg_lock_tracer.helper import BPFHelper
+from pg_lock_tracer.helper import BPFHelper, LostEventsReporter
 from pg_lock_tracer.probes import Probe, ProbeSites
 
 EXAMPLES = """examples:
@@ -76,11 +74,13 @@ parser.add_argument(
     action="store_true",
     help="compile and load the BPF program but exit afterward",
 )
+BPFHelper.add_buffer_size_argument(parser)
 
 
 class PGSpinDelayTracer:
     def __init__(self, prog_args):
         self.bpf_instance = None
+        self.lost_events = None
         self.args = prog_args
         self.probe_sites = ProbeSites(self.args.path, self.args.verbose)
 
@@ -91,7 +91,7 @@ class PGSpinDelayTracer:
     def _decode_field(value):
         return value.decode("utf-8", "replace").rstrip("\x00")
 
-    def print_lock_event(self, _cpu, data, _size):
+    def print_lock_event(self, _ctx, data, _size):
         """
         Print a new spin delay event.
         """
@@ -125,15 +125,16 @@ class PGSpinDelayTracer:
         bpf_cflags = ["-Wno-macro-redefined"] if not self.args.verbose else []
 
         print("===> Compiling BPF program")
-        self.bpf_instance = BPF(text=bpf_program, cflags=bpf_cflags)
+        self.bpf_instance = BPFHelper.create_bpf_instance(
+            bpf_program, bpf_cflags, self.args.buffer_size
+        )
 
         print("===> Attaching BPF probes")
         self.attach_probes()
 
         # Open the event queue
-        self.bpf_instance["lockevents"].open_perf_buffer(
-            self.print_lock_event, page_cnt=BPFHelper.page_cnt
-        )
+        self.bpf_instance["lockevents"].open_ring_buffer(self.print_lock_event)
+        self.lost_events = LostEventsReporter(self.bpf_instance, self.args.buffer_size)
 
     def attach_probes(self):
         """
@@ -148,8 +149,10 @@ class PGSpinDelayTracer:
         print("===> Ready to trace")
         while True:
             try:
-                self.bpf_instance.perf_buffer_poll()
+                self.bpf_instance.ring_buffer_poll(timeout=1000)
+                self.lost_events.check()
             except KeyboardInterrupt:
+                self.lost_events.summary()
                 sys.exit(0)
 
 

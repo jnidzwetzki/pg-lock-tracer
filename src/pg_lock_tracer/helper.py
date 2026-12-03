@@ -2,9 +2,12 @@
 Helper classes
 """
 
+import argparse
 import os
+import platform
 import re
 import resource
+import sys
 from pathlib import Path
 from typing import ClassVar
 
@@ -101,8 +104,86 @@ class PostgreSQLLockHelper:
 
 
 class BPFHelper:
-    # The size of the kernel ring buffer
-    page_cnt = 2048
+    # The default size of the ring buffer that transfers the events from the
+    # kernel to user space (in MiB, shared by all CPUs)
+    DEFAULT_BUFFER_SIZE_MIB = 32
+
+    # The BPF ring buffer is available since Linux 5.8
+    RING_BUFFER_KERNEL = (5, 8)
+
+    @staticmethod
+    def buffer_size(value):
+        """
+        Parse the --buffer-size option. The ring buffer must consist of a
+        power of two pages, so only powers of two (in MiB) are accepted.
+        """
+        try:
+            size = int(value)
+        except ValueError:
+            size = 0
+
+        if size < 1 or size & (size - 1):
+            raise argparse.ArgumentTypeError(
+                f"invalid buffer size {value!r}, the buffer size must be a "
+                "power of two, e.g., 32, 64, or 128"
+            )
+
+        return size
+
+    @staticmethod
+    def add_buffer_size_argument(parser):
+        """
+        Add the --buffer-size option to the argument parser of a tool
+        """
+        parser.add_argument(
+            "--buffer-size",
+            type=BPFHelper.buffer_size,
+            default=BPFHelper.DEFAULT_BUFFER_SIZE_MIB,
+            metavar="MIB",
+            help="size of the ring buffer for the events in MiB, a power of two "
+            f"(default: {BPFHelper.DEFAULT_BUFFER_SIZE_MIB}). Use a larger buffer "
+            "if events are lost.",
+        )
+
+    @staticmethod
+    def buffer_pages(size_mib):
+        """
+        The number of pages of a ring buffer of the given size in MiB. Page
+        sizes are powers of two, so the result is a power of two as well.
+        """
+        return size_mib * 1024 * 1024 // os.sysconf("SC_PAGE_SIZE")
+
+    @staticmethod
+    def kernel_version():
+        """
+        The version of the running kernel as (major, minor), or None if it
+        cannot be determined
+        """
+        match = re.match(r"(\d+)\.(\d+)", platform.release())
+        return (int(match[1]), int(match[2])) if match else None
+
+    @staticmethod
+    def create_bpf_instance(text, cflags, buffer_size, **kwargs):
+        """
+        Compile and load the BPF program. The size of the ring buffer (in
+        MiB) is passed to the program as PAGE_CNT. If loading fails on a
+        kernel without ring buffer support (older than Linux 5.8), a clear
+        error is raised. The version is only checked after a failure, since
+        some distributions backport the ring buffer to older kernels.
+        """
+        cflags = [*cflags, f"-DPAGE_CNT={BPFHelper.buffer_pages(buffer_size)}"]
+
+        try:
+            return BPF(text=text, cflags=cflags, **kwargs)
+        except Exception as error:
+            version = BPFHelper.kernel_version()
+            if version is not None and version < BPFHelper.RING_BUFFER_KERNEL:
+                raise ValueError(
+                    "Unable to load the BPF program. pg-lock-tracer requires "
+                    "Linux 5.8 or newer (BPF ring buffer), but the kernel is "
+                    f"{platform.release()}"
+                ) from error
+            raise
 
     @staticmethod
     def enum_to_defines(enum_instance, prefix):
@@ -209,3 +290,54 @@ class BPFHelper:
                 )
                 if verbose:
                     print(f"Attaching to {function} at address {address} on return")
+
+
+class LostEventsReporter:
+    """
+    Report events that are lost because the ring buffer is full. The BPF
+    programs count them in the lost_events array (one u64 at index 0).
+    check() is called after each poll of the ring buffer and prints a warning
+    if more events were lost, summary() prints the total on exit.
+    """
+
+    def __init__(self, bpf_instance, buffer_size):
+        self.bpf_instance = bpf_instance
+        self.buffer_size = buffer_size
+        self.reported = 0
+
+    def lost_events(self):
+        """
+        The number of lost events since the start of the tool
+        """
+        return self.bpf_instance["lost_events"][0].value
+
+    def check(self):
+        """
+        Print a warning if events were lost since the last check
+        """
+        total = self.lost_events()
+
+        if total > self.reported:
+            print(
+                f"===> Warning: {total - self.reported} events lost because the "
+                "buffer is full, the output is incomplete. Use a larger buffer, "
+                f"e.g., --buffer-size {self.buffer_size * 2} (current: "
+                f"{self.buffer_size} MiB)",
+                file=sys.stderr,
+            )
+            self.reported = total
+
+    def summary(self, statistics=False):
+        """
+        Print the total number of lost events (if any) on exit
+        """
+        self.check()
+
+        if self.reported == 0:
+            return
+
+        message = f"===> Warning: {self.reported} events were lost in total"
+        if statistics:
+            message += ", the statistics are based on incomplete data"
+
+        print(message, file=sys.stderr)

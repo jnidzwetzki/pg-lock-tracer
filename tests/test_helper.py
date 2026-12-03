@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 
+import argparse
 import re
 import unittest
 from unittest import mock
 
-from pg_lock_tracer.helper import BPFHelper, PostgreSQLLockHelper
+from pg_lock_tracer.helper import BPFHelper, LostEventsReporter, PostgreSQLLockHelper
 
 
 class UNITTests(unittest.TestCase):
@@ -180,3 +181,133 @@ class UNITTests(unittest.TestCase):
             "my_exec_simple_query",
         ):
             self.assertFalse(re.match(regex, name), name)
+
+    def test_buffer_size(self):
+        """
+        The buffer size (in MiB) must be a power of two
+        """
+        for value in ("1", "32", "256"):
+            self.assertEqual(int(value), BPFHelper.buffer_size(value))
+
+        for value in ("0", "-1", "3", "48", "abc", ""):
+            with self.assertRaisesRegex(argparse.ArgumentTypeError, "power of two"):
+                BPFHelper.buffer_size(value)
+
+    def test_buffer_size_argument(self):
+        """
+        The --buffer-size option has a default and rejects invalid values
+        """
+        parser = argparse.ArgumentParser()
+        BPFHelper.add_buffer_size_argument(parser)
+
+        self.assertEqual(
+            BPFHelper.DEFAULT_BUFFER_SIZE_MIB, parser.parse_args([]).buffer_size
+        )
+        self.assertEqual(64, parser.parse_args(["--buffer-size", "64"]).buffer_size)
+
+        with (
+            mock.patch("sys.stderr"),
+            self.assertRaises(SystemExit),
+        ):
+            parser.parse_args(["--buffer-size", "48"])
+
+    def test_buffer_pages(self):
+        """
+        The buffer size in MiB is converted into pages of the system
+        """
+        module = "pg_lock_tracer.helper.os.sysconf"
+
+        with mock.patch(module, return_value=4096):
+            self.assertEqual(8192, BPFHelper.buffer_pages(32))
+            self.assertEqual(256, BPFHelper.buffer_pages(1))
+
+        # arm64 kernels with 64K pages
+        with mock.patch(module, return_value=65536):
+            self.assertEqual(512, BPFHelper.buffer_pages(32))
+
+    def test_create_bpf_instance(self):
+        """
+        The buffer size is passed as PAGE_CNT, loading errors on kernels
+        without ring buffer support are explained
+        """
+        module = "pg_lock_tracer.helper"
+
+        with (
+            mock.patch(f"{module}.BPF") as bpf,
+            mock.patch(f"{module}.os.sysconf", return_value=4096),
+        ):
+            BPFHelper.create_bpf_instance("text", ["-Wno-x"], 32, usdt_contexts=[])
+        bpf.assert_called_once_with(
+            text="text", cflags=["-Wno-x", "-DPAGE_CNT=8192"], usdt_contexts=[]
+        )
+
+        # Loading fails on an old kernel
+        with (
+            mock.patch(f"{module}.BPF", side_effect=Exception("map error")),
+            mock.patch(f"{module}.platform.release", return_value="5.4.0-42-generic"),
+            self.assertRaisesRegex(ValueError, "requires Linux 5.8 or newer"),
+        ):
+            BPFHelper.create_bpf_instance("text", [], 32)
+
+        # Loading fails on a new kernel: the original error is raised
+        with (
+            mock.patch(f"{module}.BPF", side_effect=Exception("map error")),
+            mock.patch(f"{module}.platform.release", return_value="6.12.0-amd64"),
+            self.assertRaisesRegex(Exception, "map error"),
+        ):
+            BPFHelper.create_bpf_instance("text", [], 32)
+
+    def test_kernel_version(self):
+        """
+        Parse the version of the running kernel
+        """
+        module = "pg_lock_tracer.helper.platform.release"
+
+        with mock.patch(module, return_value="6.12.117+deb13-amd64"):
+            self.assertEqual((6, 12), BPFHelper.kernel_version())
+
+        with mock.patch(module, return_value="4.18.0-553.el8_10.x86_64"):
+            self.assertEqual((4, 18), BPFHelper.kernel_version())
+
+        with mock.patch(module, return_value="unknown"):
+            self.assertIsNone(BPFHelper.kernel_version())
+
+    def test_lost_events_reporter(self):
+        """
+        Lost events are reported once per increase and in total on exit
+        """
+        lost = mock.Mock(value=0)
+        bpf_instance = {"lost_events": {0: lost}}
+        reporter = LostEventsReporter(bpf_instance, 32)
+
+        with mock.patch("builtins.print") as output:
+            # No lost events, no warning
+            reporter.check()
+            reporter.summary(statistics=True)
+            output.assert_not_called()
+
+            # Lost events are reported with a larger buffer size as hint
+            lost.value = 5
+            reporter.check()
+            self.assertEqual(1, output.call_count)
+            message = output.call_args.args[0]
+            self.assertIn("5 events lost", message)
+            self.assertIn("--buffer-size 64", message)
+            self.assertIn("current: 32 MiB", message)
+
+            # Unchanged: no new warning
+            reporter.check()
+            self.assertEqual(1, output.call_count)
+
+            # Only the new lost events are reported
+            lost.value = 7
+            reporter.check()
+            self.assertEqual(2, output.call_count)
+            self.assertIn("2 events lost", output.call_args.args[0])
+
+            # The total is printed on exit
+            reporter.summary(statistics=True)
+            self.assertEqual(3, output.call_count)
+            message = output.call_args.args[0]
+            self.assertIn("7 events were lost in total", message)
+            self.assertIn("statistics are based on incomplete data", message)

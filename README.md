@@ -109,7 +109,7 @@ pg_spinlock_delay_tracer -x /usr/lib/postgresql/17/bin/postgres
 
 ### Installation
 
-The PostgreSQL lock tracing tools are available as a Python package and require Python 3.11 or newer. These tools depend on the Python package for BPF. Unfortunately, this package is currently not available via `pip` (the Python package manager). Therefore, the package of the Linux distribution needs to be installed to provide this dependency. On Debian and Ubuntu, this can be done by executing the following command:
+The PostgreSQL lock tracing tools are available as a Python package and require Python 3.11 or newer and Linux 5.8 or newer. These tools depend on the Python package for BPF. Unfortunately, this package is currently not available via `pip` (the Python package manager). Therefore, the package of the Linux distribution needs to be installed to provide this dependency. On Debian and Ubuntu, this can be done by executing the following command:
 
 ```shell
 apt install python3-bpfcc
@@ -188,6 +188,16 @@ Limitations:
 * If neither the function symbol nor debug information is available, `pg_lock_tracer` stops with an error that asks to install the debug symbols.
 
 `pg_lw_lock_trace` uses [USDT probes](https://www.postgresql.org/docs/current/dynamic-trace.html). Therefore, PostgreSQL has to be compiled with `--enable-dtrace` to use this script.
+
+### Lost Events
+
+The tools send the traced events from the kernel to user space via a BPF ring buffer, which is shared by all CPUs and keeps the order of the events. If the events are produced faster than the tool can process them, the buffer becomes full, and new events are lost. In this case, the tools print a warning like the following, and the total number of lost events on exit:
+
+```text
+===> Warning: 1234 events lost because the buffer is full, the output is incomplete. Use a larger buffer, e.g., --buffer-size 64 (current: 32 MiB)
+```
+
+The size of the buffer can be set with the `--buffer-size` option (in MiB, a power of two, default: 32). Tracing fewer events (e.g., with the `-t` option of `pg_lock_tracer`) also reduces the load.
 
 ## License
 

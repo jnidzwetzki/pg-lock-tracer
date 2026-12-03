@@ -16,11 +16,10 @@ import sys
 from abc import ABC, abstractmethod
 from enum import IntEnum, auto, unique
 
-from bcc import BPF
 from prettytable import PrettyTable
 
 from pg_lock_tracer import __version__
-from pg_lock_tracer.helper import BPFHelper, PostgreSQLLockHelper
+from pg_lock_tracer.helper import BPFHelper, LostEventsReporter, PostgreSQLLockHelper
 from pg_lock_tracer.oid_resolver import OIDResolver
 from pg_lock_tracer.probes import Probe, ProbeSites
 
@@ -302,6 +301,7 @@ parser.add_argument(
     action="store_true",
     help="compile and load the BPF program but exit afterward",
 )
+BPFHelper.add_buffer_size_argument(parser)
 
 
 @unique
@@ -401,7 +401,7 @@ class PGLockTraceOutput(ABC):
         self.pids = pids
 
     @abstractmethod
-    def print_event(self, _cpu, data, _size):
+    def print_event(self, _ctx, data, _size):
         """
         Handle the output of the given event. Subclasses will implement
         the concrete logic.
@@ -494,7 +494,7 @@ class PGLockTraceOutput(ABC):
 
 
 class PGLockTraceOutputHuman(PGLockTraceOutput):
-    def print_event(self, _cpu, data, _size):  # noqa: PLR0912, PLR0915
+    def print_event(self, _ctx, data, _size):  # noqa: PLR0912, PLR0915
         """
         Print event in a human readable format
         """
@@ -624,7 +624,7 @@ class PGLockTraceOutputHuman(PGLockTraceOutput):
 
 
 class PGLockTraceOutputJSON(PGLockTraceOutput):
-    def print_event(self, _cpu, data, _size):
+    def print_event(self, _ctx, data, _size):
         """
         Print event in JSON format
         """
@@ -718,6 +718,7 @@ class PGLockTraceOutputJSON(PGLockTraceOutput):
 class PGLockTracer:
     def __init__(self, prog_args):
         self.bpf_instance = None
+        self.lost_events = None
         self.bpf_stacks = None
         self.output_file = None
         self.output_class = None
@@ -809,7 +810,9 @@ class PGLockTracer:
         bpf_cflags = ["-Wno-macro-redefined"] if not self.args.verbose else []
 
         print("===> Compiling BPF program")
-        self.bpf_instance = BPF(text=bpf_program_final, cflags=bpf_cflags)
+        self.bpf_instance = BPFHelper.create_bpf_instance(
+            bpf_program_final, bpf_cflags, self.args.buffer_size
+        )
 
         print("===> Attaching BPF probes")
         self.attach_probes()
@@ -842,9 +845,8 @@ class PGLockTracer:
         )
 
         # Open the event queue
-        self.bpf_instance["lockevents"].open_perf_buffer(
-            self.output_class.print_event, page_cnt=BPFHelper.page_cnt
-        )
+        self.bpf_instance["lockevents"].open_ring_buffer(self.output_class.print_event)
+        self.lost_events = LostEventsReporter(self.bpf_instance, self.args.buffer_size)
 
     def active_probes(self):
         """
@@ -870,13 +872,15 @@ class PGLockTracer:
         print("===> Ready to trace queries")
         while True:
             try:
-                self.bpf_instance.perf_buffer_poll()
+                self.bpf_instance.ring_buffer_poll(timeout=1000)
+                self.lost_events.check()
             except KeyboardInterrupt:
                 if self.output_file:
                     self.output_file.close()
 
                 if self.args.statistics:
                     self.output_class.print_statistics()
+                self.lost_events.summary(self.args.statistics)
                 sys.exit(0)
 
 

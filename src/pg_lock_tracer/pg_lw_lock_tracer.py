@@ -13,11 +13,11 @@ import argparse
 import sys
 from enum import IntEnum, unique
 
-from bcc import BPF, USDT
+from bcc import USDT
 from prettytable import PrettyTable
 
 from pg_lock_tracer import __version__
-from pg_lock_tracer.helper import BPFHelper
+from pg_lock_tracer.helper import BPFHelper, LostEventsReporter
 
 EXAMPLES = """examples:
 # Trace the LW locks of the PID 1234
@@ -62,6 +62,7 @@ parser.add_argument(
     help="compile and load the BPF program but exit afterward",
 )
 parser.add_argument("--statistics", action="store_true", help="print lock statistics")
+BPFHelper.add_buffer_size_argument(parser)
 
 
 @unique
@@ -177,6 +178,7 @@ class LockStatisticsEntry:
 class PGLWLockTracer:
     def __init__(self, prog_args):
         self.bpf_instance = None
+        self.lost_events = None
         self.usdts = None
         self.prog_args = prog_args
         self.statistics = {}
@@ -246,7 +248,7 @@ class PGLWLockTracer:
 
         return event.timestamp - self.last_lock_request_time[event.pid]
 
-    def print_lock_event(self, _cpu, data, _size):
+    def print_lock_event(self, _ctx, data, _size):
         """
         Print a new lock event.
 
@@ -334,12 +336,16 @@ class PGLWLockTracer:
         bpf_cflags = ["-Wno-macro-redefined"] if not self.prog_args.verbose else []
 
         print("===> Compiling BPF program")
-        self.bpf_instance = BPF(
-            text=bpf_program_final, cflags=bpf_cflags, usdt_contexts=self.usdts
+        self.bpf_instance = BPFHelper.create_bpf_instance(
+            bpf_program_final,
+            bpf_cflags,
+            self.prog_args.buffer_size,
+            usdt_contexts=self.usdts,
         )
 
-        self.bpf_instance["lockevents"].open_perf_buffer(
-            self.print_lock_event, page_cnt=BPFHelper.page_cnt
+        self.bpf_instance["lockevents"].open_ring_buffer(self.print_lock_event)
+        self.lost_events = LostEventsReporter(
+            self.bpf_instance, self.prog_args.buffer_size
         )
 
     def print_statistics(self):
@@ -405,10 +411,12 @@ class PGLWLockTracer:
         print("===> Ready to trace")
         while True:
             try:
-                self.bpf_instance.perf_buffer_poll()
+                self.bpf_instance.ring_buffer_poll(timeout=1000)
+                self.lost_events.check()
             except KeyboardInterrupt:
                 if self.prog_args.statistics:
                     self.print_statistics()
+                self.lost_events.summary(self.prog_args.statistics)
                 sys.exit(0)
 
 
