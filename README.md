@@ -143,14 +143,14 @@ pip install git+https://github.com/jnidzwetzki/pg-lock-tracer
 Want to work on the tools themselves? See [CONTRIBUTING.md](https://github.com/jnidzwetzki/pg-lock-tracer/blob/main/CONTRIBUTING.md) for the development setup.
 
 ### PostgreSQL Build
-The software is tested with PostgreSQL versions 15, 16, 17, 18, and 19. In order to be able to attach the _uprobes_ to the functions, they should not to be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
+The software is tested with PostgreSQL versions 15, 16, 17, 18, and 19. In order to be able to attach the _uprobes_ to the functions, they should not be optimized away (e.g., inlined) during the compilation of PostgreSQL. Otherwise, errors like `Unable to locate function XXX` will occur when `pg_lock_tracer` is started. For optimized builds, see the experimental support for production builds below.
 
 It is recommended to compile PostgreSQL with the following CFLAGS: `CFLAGS="-ggdb -Og -g3 -fno-omit-frame-pointer"`. 
 
 #### Production Builds (Experimental)
 
 > [!WARNING]
-> `pg_lock_tracer` and `pg_spinlock_delay_tracer` now support experimental optimized production builds on x86_64 and arm64 (aarch64). In these builds, the compiler inlines functions into their callers. For example, `GrantLock` is inlined into `LockAcquireExtended`, `FastPathGrantRelationLock` appears only as an inlined copy, and the spin counting of `perform_spin_delay` is inlined into `s_lock`. A _uprobe_ on the function symbol will not detect calls to these inlined copies.
+> `pg_lock_tracer` and `pg_spinlock_delay_tracer` now support experimental optimized production builds on x86_64 and arm64 (aarch64). In these builds, the compiler inlines functions into their callers. For example, `GrantLock` is inlined into `LockAcquireExtended`, `FastPathGrantRelationLock` appears only as an inlined copy, and the spin counting of `perform_spin_delay` is inlined into `s_lock`. A _uprobe_ on the function symbol will not detect calls to these inlined copies. See [this](https://jnidzwetzki.github.io/2026/12/12/tracing-postgresql-production-builds-ebpf-dwarf.html) blog post for more information.
 
 The following table shows which tools work with which PostgreSQL builds:
 
