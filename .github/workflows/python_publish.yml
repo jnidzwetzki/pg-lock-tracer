@@ -14,7 +14,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Install dependencies
       run: |
@@ -41,16 +43,18 @@ jobs:
     - name: Build package
       run: python -m build
 
+    # Trusted publishing is not configured on PyPI and TestPyPI, so the uploads
+    # use API tokens
     - name: Upload to test.pypi
       if: github.event_name == 'release'
-      run: 'twine upload --non-interactive --repository testpypi dist/*'
+      run: 'twine upload --non-interactive --repository testpypi dist/*' # zizmor: ignore[use-trusted-publishing]
       env:
         TWINE_USERNAME: '__token__'
         TWINE_PASSWORD: '${{ secrets.TWINE_PASSWORD_TEST }}'
 
     - name: Upload to pypi
       if: github.event_name == 'release'
-      run: 'twine upload --non-interactive dist/*'
+      run: 'twine upload --non-interactive dist/*' # zizmor: ignore[use-trusted-publishing]
       env:
         TWINE_USERNAME: '__token__'
         TWINE_PASSWORD: '${{ secrets.TWINE_PASSWORD }}'
