@@ -25,7 +25,7 @@ jobs:
       - name: Install needed tools
         run: |
           sudo apt update
-          sudo apt install python3-bpfcc dwz
+          sudo apt install python3-bpfcc dwz libdebuginfod-dev
           # Cross compiler for the tests of the DWARF resolver with arm64 binaries
           sudo apt install gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 

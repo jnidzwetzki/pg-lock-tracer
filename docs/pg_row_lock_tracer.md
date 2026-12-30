@@ -20,6 +20,9 @@ pg_row_lock_tracer -p 1234 -x /usr/lib/postgresql/18/bin/postgres -v
 
 # Trace the row locks and show statistics
 pg_row_lock_tracer -x /usr/lib/postgresql/18/bin/postgres --statistics
+
+# Download the debug symbols (only for Debian's own packages, see Debuginfod in the README)
+sudo pg_row_lock_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
 ```
 
 ## Example Output

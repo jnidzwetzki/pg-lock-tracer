@@ -18,7 +18,7 @@ from enum import IntEnum, auto, unique
 
 from prettytable import PrettyTable
 
-from pg_lock_tracer import __version__
+from pg_lock_tracer import __version__, debuginfod
 from pg_lock_tracer.helper import BPFHelper, LostEventsReporter, PostgreSQLLockHelper
 from pg_lock_tracer.oid_resolver import OIDResolver
 from pg_lock_tracer.probes import Probe, ProbeSites
@@ -55,6 +55,9 @@ pg_lock_tracer -x /home/jan/postgresql-sandbox/bin/REL_15_1_DEBUG/bin/postgres -
 
 # Show statistics about locks
 pg_lock_tracer -x /home/jan/postgresql-sandbox/bin/REL_15_1_DEBUG/bin/postgres -p 1234 --statistics
+
+# Download the debug symbols of the Debian package
+pg_lock_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
 """
 
 
@@ -302,6 +305,7 @@ parser.add_argument(
     help="compile and load the BPF program but exit afterward",
 )
 BPFHelper.add_buffer_size_argument(parser)
+debuginfod.add_argument(parser)
 
 
 @unique
@@ -889,6 +893,7 @@ def main():
     Entry point for the BPF based PostgreSQL lock tracer.
     """
     args = parser.parse_args()
+    debuginfod.set_urls(args.debuginfod_urls)
 
     pg_lock_tracer = PGLockTracer(args)
     pg_lock_tracer.init()

@@ -41,6 +41,9 @@ pg_lock_tracer -x /usr/lib/postgresql/15/bin/postgres -p 1234 -o trace
 # Show statistics about locks
 pg_lock_tracer -x /usr/lib/postgresql/15/bin/postgres -p 1234 --statistics
 
+# Download the debug symbols (only for Debian's own packages, see Debuginfod in the README)
+sudo pg_lock_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
+
 # Create an animated lock graph (with Oids)
 pg_lock_tracer -x /usr/lib/postgresql/15/bin/postgres -p 1234 -j -o locks.json
 animate_lock_graph -i lock -o locks.html

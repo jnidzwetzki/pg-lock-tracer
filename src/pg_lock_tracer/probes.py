@@ -8,6 +8,7 @@ completely (no symbol) are probed at their copies only.
 """
 
 import re
+import struct
 from enum import IntEnum
 from typing import NamedTuple
 
@@ -15,6 +16,9 @@ from bcc import BPF
 
 from pg_lock_tracer.dwarf_sites import DwarfSiteResolver, find_debug_info, render_sites
 from pg_lock_tracer.helper import BPFHelper
+
+# The type of function symbols in the ELF symbol table
+STT_FUNC = 2
 
 
 def _plural(count, singular, plural):
@@ -51,6 +55,42 @@ class Probe(NamedTuple):
     @property
     def handler(self):
         return "handle_" + self.bpf_fn.removeprefix("bpf_")
+
+
+def debug_symbol_addresses(debug_info, regex):
+    """
+    The addresses of the functions in the symbol table of the debug
+    information whose names match the regex.
+
+    BCC does not find these symbols if the debug information was downloaded
+    with debuginfod, since it only searches the installed debug files.
+    """
+    symbols = debug_info.get_section_by_name(".symtab")
+    if symbols is None:
+        return set()
+
+    # Find the names in the string table and then the symbols that refer to
+    # them. A name can be stored as the end of a longer name. Iterating over
+    # the symbols with pyelftools takes several seconds for PostgreSQL.
+    pattern = regex.removeprefix("^").removesuffix("$").encode()
+    name_offsets = {
+        match.start()
+        for match in re.finditer(
+            rb"(?:%s)(?=\x00)" % pattern, symbols.stringtable.data()
+        )
+    }
+    if not name_offsets:
+        return set()
+
+    # Elf64_Sym: st_name, st_info, st_other, st_shndx, st_value, st_size
+    # (all supported architectures have 64 bit). The lower bits of st_info are
+    # the type of the symbol.
+    layout = ("<" if debug_info.little_endian else ">") + "IBBHQQ"
+    return {
+        value
+        for name, info, _, _, value, _ in struct.iter_unpack(layout, symbols.data())
+        if name in name_offsets and info & 0xF == STT_FUNC
+    }
 
 
 def find_probe_sites(resolver, probe):
@@ -92,6 +132,10 @@ class ProbeSites:
         # The functions that have no symbol (completely inlined)
         self.functions_without_symbol = set()
 
+        # The functions whose symbol is only part of the debug information,
+        # they are probed by address (function name -> addresses)
+        self.debug_symbols = {}
+
         # The probes at the copies as (BPF function name, address)
         self.site_probes = []
 
@@ -118,17 +162,51 @@ class ProbeSites:
                 )
             }
 
-            if not symbols[probe.function] and not self.functions_without_symbol:
-                print(
-                    f"===> Function {probe.function} not found in the binary "
-                    "(probably inlined), falling back to the DWARF debug "
-                    "information, this may take a while"
-                )
-
             if not symbols[probe.function]:
                 self.functions_without_symbol.add(probe.function)
 
-        # An inlined copy has no return, return probes need the symbol
+        return symbols
+
+    def resolve_debug_symbols(self, debug_info, symbols):
+        """
+        Search the functions without symbol in the symbol table of the debug
+        information and add their addresses to symbols. The symbols of static
+        functions (e.g., exec_simple_query) are stripped from the binaries of
+        the distributions.
+        """
+        self.debug_symbols = {}
+
+        for function in sorted(self.functions_without_symbol):
+            addresses = debug_symbol_addresses(
+                debug_info, BPFHelper.symbol_regex(function)
+            )
+            if addresses:
+                self.debug_symbols[function] = addresses
+                symbols[function] = addresses
+
+        self.functions_without_symbol -= self.debug_symbols.keys()
+
+    @staticmethod
+    def announce_missing_symbols(symbols):
+        """
+        Announce the search in the debug information if a function has no
+        symbol. Returns whether a message was printed.
+        """
+        for function, addresses in symbols.items():
+            if not addresses:
+                print(
+                    f"===> Function {function} not found in the binary "
+                    "(probably inlined), falling back to the DWARF debug "
+                    "information, this may take a while"
+                )
+                return True
+
+        return False
+
+    def print_missing_returns(self, probes):
+        """
+        An inlined copy has no return, return probes need the symbol
+        """
         for probe in probes:
             if not probe.on_enter and probe.function in self.functions_without_symbol:
                 print(
@@ -137,7 +215,29 @@ class ProbeSites:
                     "cannot be traced"
                 )
 
-        return symbols
+    def resolve_symbols_only(self, probes):
+        """
+        Find the symbols of functions that are never inlined (e.g., since they
+        are called via a function pointer), so there are no copies to search
+        for. The debug information is only needed if the symbols are stripped
+        from the binary.
+        """
+        symbols = self.resolve_symbols(probes)
+        if not self.functions_without_symbol:
+            return
+
+        debug_info = find_debug_info(self.path)
+        if debug_info is not None:
+            self.resolve_debug_symbols(debug_info, symbols)
+
+        if self.functions_without_symbol:
+            raise ValueError(
+                f"Unable to locate function {min(self.functions_without_symbol)} "
+                f"in {self.path}. Install the debug symbols of PostgreSQL (e.g., "
+                "postgresql-NN-dbgsym), use a build with debug information (-g), "
+                "or download the debug symbols of a distribution package with "
+                "--debuginfod-urls"
+            )
 
     def resolve(self, probes):
         """
@@ -152,7 +252,13 @@ class ProbeSites:
         # Resolve the symbols first, this is fast
         symbols = self.resolve_symbols(probes)
 
+        announced = self.announce_missing_symbols(symbols)
+
         debug_info = find_debug_info(self.path)
+        if debug_info is not None:
+            self.resolve_debug_symbols(debug_info, symbols)
+
+        self.print_missing_returns(probes)
 
         if debug_info is None:
             print(
@@ -160,7 +266,7 @@ class ProbeSites:
                 "calls of inlined functions are not traced"
             )
         else:
-            if not self.functions_without_symbol:
+            if not announced:
                 print(
                     "===> Searching the DWARF debug information for inlined "
                     "copies of the probed functions, this may take a while"
@@ -179,7 +285,7 @@ class ProbeSites:
 
                 covered = set(symbol_addresses)
                 for function in (probe.function, *merged):
-                    covered |= self.partial_copies(function)
+                    covered |= self.partial_copies(debug_info, function)
 
                 probe_sites = [
                     site for site in all_sites if site.address not in covered
@@ -201,8 +307,9 @@ class ProbeSites:
                         f"Unable to locate function {probe.function} in "
                         f"{self.path}. The function is probably inlined, "
                         "install the debug symbols of PostgreSQL (e.g., "
-                        "postgresql-NN-dbgsym) or use a build with debug "
-                        "information (-g)"
+                        "postgresql-NN-dbgsym), use a build with debug "
+                        "information (-g), or download the debug symbols of a "
+                        "distribution package with --debuginfod-urls"
                     )
                 raise ValueError(
                     f"Unable to locate function {probe.function} in "
@@ -226,7 +333,8 @@ class ProbeSites:
         site_probes, self.site_probes = render_sites(sites)
         return site_probes
 
-    def partial_copies(self, function):
+    @staticmethod
+    def partial_copies(debug_info, function):
         """
         The addresses of the partial copies of a function. With partial
         inlining, GCC inlines the beginning of a function (e.g., a check
@@ -235,12 +343,9 @@ class ProbeSites:
         out-of-line copy in the DWARF debug information, but probing it would
         report a call that is already reported by the inlined copy again.
         """
-        return {
-            address
-            for _, address in BPF.get_user_functions_and_addresses(
-                self.path, rf"^{re.escape(function)}\.part\.\d+$"
-            )
-        }
+        return debug_symbol_addresses(
+            debug_info, rf"^{re.escape(function)}\.part\.\d+$"
+        )
 
     @staticmethod
     def print_call_sites(probe, symbol_addresses, sites, merged=()):
@@ -337,6 +442,10 @@ class ProbeSites:
             if probe.function in self.functions_without_symbol:
                 continue
 
+            if probe.function in self.debug_symbols:
+                self.attach_debug_symbol(bpf_instance, probe)
+                continue
+
             BPFHelper.register_ebpf_probe(
                 self.path,
                 bpf_instance,
@@ -347,6 +456,25 @@ class ProbeSites:
             )
 
         self.attach_site_probes(bpf_instance)
+
+    def attach_debug_symbol(self, bpf_instance, probe):
+        """
+        Attach a probe to a function whose symbol is only part of the debug
+        information. BCC does not know the symbol, so the address is used.
+        """
+        attach = (
+            bpf_instance.attach_uprobe
+            if probe.on_enter
+            else bpf_instance.attach_uretprobe
+        )
+
+        for address in sorted(self.debug_symbols[probe.function]):
+            attach(name=self.path, addr=address, fn_name=probe.bpf_fn)
+            if self.verbose:
+                print(
+                    f"Attaching to {probe.function} at address {address} on "
+                    f"{'enter' if probe.on_enter else 'return'}"
+                )
 
     def attach_site_probes(self, bpf_instance):
         """

@@ -158,10 +158,10 @@ The following table shows which tools work with which PostgreSQL builds:
 |---|---|---|---|
 | `pg_lock_tracer` | _uprobes_ on lock, table, transaction, and query functions | ✅ | ⚠️ Experimental (x86_64 and arm64), needs the debug symbols to trace inlined functions |
 | `pg_lw_lock_tracer` | USDT probes | ✅ (with `--enable-dtrace`) | ✅ with `--enable-dtrace` (the apt.postgresql.org packages are built with it) |
-| `pg_row_lock_tracer` | _uprobe_ on `heapam_tuple_lock` | ✅ | ✅ (the function is called via the table access method and is never inlined) |
+| `pg_row_lock_tracer` | _uprobe_ on `heapam_tuple_lock` | ✅ | ✅ (the function is called via the table access method and is never inlined), needs the debug symbols if the binary is stripped |
 | `pg_spinlock_delay_tracer` | _uprobe_ on `perform_spin_delay` | ✅ | ⚠️ Experimental (x86_64 and arm64), needs the debug symbols to trace the inlined copies; without them, only calls of the out-of-line copy are traced (with LTO, almost none) |
 
-If [DWARF](https://dwarfstd.org/) debug information is available, `pg_lock_tracer` and `pg_spinlock_delay_tracer` use it to find all inlined copies of the traced functions and attach a probe to each one. They read function parameters, such as the lock mode, from the locations given by the debug information, like registers. The tools search for debug information in the binary itself (if PostgreSQL is compiled with `-g`), in `/usr/lib/debug/.build-id/`, and in the file referenced by the `.gnu_debuglink` section. To install debug symbols from [apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt), use the following command:
+If [DWARF](https://dwarfstd.org/) debug information is available, `pg_lock_tracer` and `pg_spinlock_delay_tracer` use it to find all inlined copies of the traced functions and attach a probe to each one. They read function parameters, such as the lock mode, from the locations given by the debug information, like registers. The tools search for debug information in the binary itself (if PostgreSQL is compiled with `-g`), in `/usr/lib/debug/.build-id/`, in the file referenced by the `.gnu_debuglink` section, and optionally on [debuginfod](#debuginfod) servers. To install debug symbols from [apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt), use the following command:
 
 ```shell
 apt install postgresql-17-dbgsym
@@ -175,7 +175,19 @@ When you start one of these tools, it lists the inlined copies being probed. If 
 ===> FastPathGrantRelationLock: no symbol, probed at 1 inlined copy
 ```
 
-Limitations:
+#### Debuginfod
+
+If the debug symbols are not installed, `pg_lock_tracer`, `pg_row_lock_tracer`, and `pg_spinlock_delay_tracer` can download them from [debuginfod](https://sourceware.org/elfutils/Debuginfod.html) servers. Many distributions provide such a server for their own packages (e.g., `https://debuginfod.debian.net` for Debian):
+
+```shell
+sudo pg_lock_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
+```
+
+* The remote servers are contacted only when `--debuginfod-urls` or the `DEBUGINFOD_URLS` environment variable is set. Because `sudo` usually does not preserve this variable, you will need the option in most cases. Separate multiple URLs with spaces.
+* The `libdebuginfod` client library is required, for example through the `libdebuginfod1t64` or `libdebuginfod1` package. It caches downloaded files, for example in `/root/.cache/debuginfod_client`. Further environment variables for its configuration are described in [debuginfod-find(1)](https://manpages.debian.org/debuginfod-find.1).
+* Packages from [apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt) are not available through Debian's debuginfod server. Install the corresponding `-dbgsym` package instead.
+
+#### Limitations
 
 * Only x86_64 and arm64 (aarch64) are supported. On other architectures, only the function symbols are probed.
 * On arm64, uprobes cannot be placed on some instructions (e.g., exclusive loads and stores). If an inlined copy starts with such an instruction, it is not probed, and `pg_lock_tracer` prints a warning at startup.

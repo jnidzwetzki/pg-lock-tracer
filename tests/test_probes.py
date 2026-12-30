@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
 import re
+import struct
 import unittest
 from unittest import mock
 
 from pg_lock_tracer.dwarf_sites import ArgLocation, Site
 from pg_lock_tracer.pg_lock_tracer import TraceEvents
-from pg_lock_tracer.probes import Probe, ProbeSites
+from pg_lock_tracer.probes import Probe, ProbeSites, debug_symbol_addresses
 
 PROBES = [
     Probe(
@@ -32,12 +33,36 @@ def site(address, kind="inlined"):
     )
 
 
+def symbol_entry(name_offset, address, symbol_type=2):
+    """
+    An entry of the ELF symbol table (type 2: function, 1: variable)
+    """
+    return struct.pack("<IBBHQQ", name_offset, symbol_type, 0, 1, address, 0)
+
+
+def debug_info_with_symbols(symbols):
+    """
+    A debug file with the given symbols (name -> address)
+    """
+    names = b"\x00"
+    entries = b""
+    for name, address in symbols.items():
+        entries += symbol_entry(len(names), address)
+        names += name.encode() + b"\x00"
+
+    debug_info = mock.Mock(little_endian=True)
+    symbol_table = debug_info.get_section_by_name.return_value
+    symbol_table.data.return_value = entries
+    symbol_table.stringtable.data.return_value = names
+    return debug_info
+
+
 class CallSiteTests(unittest.TestCase):
-    def resolve(self, symbols, sites, debug_info=True, part_symbols=()):
+    def resolve(self, symbols, sites, debug_info=True, debug_symbols=None):
         """
         Resolve the call sites of the probes with the given symbol addresses
-        (of GrantLock and of its partial copies GrantLock.part.N) and DWARF
-        call sites
+        of GrantLock and DWARF call sites. debug_symbols are the symbols of
+        the debug information (e.g., of the partial copies GrantLock.part.N).
         """
         tracer = ProbeSites("/bin/postgres", verbose=False)
 
@@ -47,15 +72,15 @@ class CallSiteTests(unittest.TestCase):
         def symbol_addresses(_path, regex):
             if re.match(regex, "GrantLock"):
                 return [(b"GrantLock", address) for address in symbols]
-            if re.match(regex, "GrantLock.part.0"):
-                return [(b"GrantLock.part.0", address) for address in part_symbols]
             return []
 
         module = "pg_lock_tracer.probes"
         with (
             mock.patch(
                 f"{module}.find_debug_info",
-                return_value=object() if debug_info else None,
+                return_value=(
+                    debug_info_with_symbols(debug_symbols or {}) if debug_info else None
+                ),
             ),
             mock.patch(f"{module}.DwarfSiteResolver", return_value=resolver),
             mock.patch(
@@ -131,11 +156,121 @@ class CallSiteTests(unittest.TestCase):
         """
         tracer, _ = self.resolve(
             [0x100],
-            [site(0x200), site(0x300, kind="out_of_line")],
-            part_symbols=[0x300],
+            [
+                site(0x200),
+                site(0x300, kind="out_of_line"),
+                site(0x400, kind="out_of_line"),
+            ],
+            debug_symbols={
+                "GrantLock.part.0": 0x300,
+                "GrantLock.part.0.cold": 0x400,
+                "xGrantLock.part.0": 0x400,
+            },
         )
 
-        self.assertListEqual([("site_GrantLock_200", 0x200)], tracer.site_probes)
+        self.assertListEqual(
+            [("site_GrantLock_200", 0x200), ("site_GrantLock_200", 0x400)],
+            tracer.site_probes,
+        )
+
+    def test_debug_symbol_addresses(self):
+        """
+        Search functions in the symbol table of the debug information
+        """
+        debug_info = debug_info_with_symbols({"xGrantLock": 0x400})
+        self.assertSetEqual(set(), debug_symbol_addresses(debug_info, "^GrantLock$"))
+
+        # The linker stores a name that is the end of another name only once
+        symbol_table = debug_info.get_section_by_name.return_value
+        symbol_table.data.return_value += symbol_entry(2, 0x300)
+        self.assertSetEqual({0x300}, debug_symbol_addresses(debug_info, "^GrantLock$"))
+
+        # Not a function
+        symbol_table.data.return_value += symbol_entry(2, 0x500, symbol_type=1)
+        self.assertSetEqual({0x300}, debug_symbol_addresses(debug_info, "^GrantLock$"))
+
+        # Debug information without a symbol table
+        debug_info.get_section_by_name.return_value = None
+        self.assertSetEqual(set(), debug_symbol_addresses(debug_info, "^GrantLock$"))
+
+    def test_symbol_in_debug_info(self):
+        """
+        A symbol that is only part of the debug information (stripped binary
+        and downloaded debug information) is probed by its address, including
+        the return of the function
+        """
+        for name in ("GrantLock", "GrantLock.lto_priv.0"):
+            with self.subTest(name):
+                tracer, _ = self.resolve(
+                    [],
+                    [site(0x100, kind="out_of_line"), site(0x200)],
+                    debug_symbols={name: 0x100},
+                )
+
+                self.assertSetEqual(set(), tracer.functions_without_symbol)
+                self.assertListEqual(
+                    [("site_GrantLock_200", 0x200)], tracer.site_probes
+                )
+                self.assertFalse(any("Warning" in line for line in tracer.printed))
+
+                bpf_instance = mock.Mock()
+                with mock.patch(
+                    "pg_lock_tracer.probes.BPFHelper.register_ebpf_probe"
+                ) as register:
+                    tracer.attach(bpf_instance, PROBES)
+
+                register.assert_not_called()
+                self.assertListEqual(
+                    [
+                        mock.call(
+                            name="/bin/postgres", addr=0x100, fn_name="bpf_lock_grant"
+                        ),
+                        mock.call(
+                            name="/bin/postgres",
+                            addr=0x200,
+                            fn_name="site_GrantLock_200",
+                        ),
+                    ],
+                    bpf_instance.attach_uprobe.call_args_list,
+                )
+                bpf_instance.attach_uretprobe.assert_called_once_with(
+                    name="/bin/postgres", addr=0x100, fn_name="bpf_lock_grant_end"
+                )
+
+    def test_resolve_symbols_only(self):
+        """
+        Without the search for inlined copies, the debug information is only
+        used if the symbol is not found in the binary
+        """
+        for symbols, debug_info, expected in (
+            ([(b"GrantLock", 0x100)], None, {}),
+            ([], debug_info_with_symbols({"GrantLock": 0x100}), {"GrantLock": {0x100}}),
+            ([], debug_info_with_symbols({}), None),
+            ([], None, None),
+        ):
+            tracer = ProbeSites("/bin/postgres", verbose=False)
+            module = "pg_lock_tracer.probes"
+            with (
+                self.subTest(symbols=symbols, expected=expected),
+                mock.patch(
+                    f"{module}.find_debug_info", return_value=debug_info
+                ) as find_debug_info,
+                mock.patch(f"{module}.DwarfSiteResolver") as resolver,
+                mock.patch(
+                    f"{module}.BPF.get_user_functions_and_addresses",
+                    return_value=symbols,
+                ),
+            ):
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "debuginfod-urls"):
+                        tracer.resolve_symbols_only(PROBES)
+                else:
+                    tracer.resolve_symbols_only(PROBES)
+                    self.assertDictEqual(expected, tracer.debug_symbols)
+                    self.assertSetEqual(set(), tracer.functions_without_symbol)
+
+                self.assertEqual(not symbols, find_debug_info.called)
+                resolver.assert_not_called()
 
     def test_no_symbol_and_no_debug_info(self):
         """
@@ -309,7 +444,7 @@ class MergedFunctionTests(unittest.TestCase):
         with (
             mock.patch(
                 f"{module}.find_debug_info",
-                return_value=object() if debug_info else None,
+                return_value=debug_info_with_symbols({}) if debug_info else None,
             ),
             mock.patch(f"{module}.DwarfSiteResolver", return_value=resolver),
             mock.patch(

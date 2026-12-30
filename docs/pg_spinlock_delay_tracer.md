@@ -11,6 +11,9 @@ pg_spinlock_delay_tracer -x /usr/lib/postgresql/17/bin/postgres
 
 # Trace the spinlock delays of the PID 1234
 pg_spinlock_delay_tracer -p 1234 -x /usr/lib/postgresql/17/bin/postgres
+
+# Download the debug symbols (only for Debian's own packages, see Debuginfod in the README)
+sudo pg_spinlock_delay_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
 ```
 
 ## Example Output

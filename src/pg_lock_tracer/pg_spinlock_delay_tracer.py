@@ -7,7 +7,7 @@
 import argparse
 import sys
 
-from pg_lock_tracer import __version__
+from pg_lock_tracer import __version__, debuginfod
 from pg_lock_tracer.helper import BPFHelper, LostEventsReporter
 from pg_lock_tracer.probes import Probe, ProbeSites
 
@@ -23,6 +23,9 @@ pg_spinlock_delay_tracer -p 1234 -p 5678 -x /home/jan/postgresql-sandbox/bin/REL
 
 # Trace spin delays of the PID 1234 and be verbose
 pg_spinlock_delay_tracer -p 1234 -x /home/jan/postgresql-sandbox/bin/REL_14_9_DEBUG/bin/postgres -v
+
+# Download the debug symbols of the Debian package
+pg_spinlock_delay_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
 """
 
 # With link time optimization, the beginning of perform_spin_delay (counting
@@ -75,6 +78,7 @@ parser.add_argument(
     help="compile and load the BPF program but exit afterward",
 )
 BPFHelper.add_buffer_size_argument(parser)
+debuginfod.add_argument(parser)
 
 
 class PGSpinDelayTracer:
@@ -161,6 +165,7 @@ def main():
     Entry point for the BPF based PostgreSQL spin delay tracer.
     """
     args = parser.parse_args()
+    debuginfod.set_urls(args.debuginfod_urls)
 
     pg_spin_delay_tracer = PGSpinDelayTracer(args)
     pg_spin_delay_tracer.init()

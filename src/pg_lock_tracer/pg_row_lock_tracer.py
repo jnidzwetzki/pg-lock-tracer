@@ -12,8 +12,9 @@ from enum import IntEnum, unique
 
 from prettytable import PrettyTable
 
-from pg_lock_tracer import __version__
+from pg_lock_tracer import __version__, debuginfod
 from pg_lock_tracer.helper import BPFHelper, LostEventsReporter
+from pg_lock_tracer.probes import Probe, ProbeSites
 
 EXAMPLES = """examples:
 # Trace the row locks of the given PostgreSQL binary
@@ -30,7 +31,16 @@ pg_row_lock_tracer -p 1234 -x /home/jan/postgresql-sandbox/bin/REL_14_9_DEBUG/bi
 
 # Trace the row locks and show statistics
 pg_row_lock_tracer -x /home/jan/postgresql-sandbox/bin/REL_14_9_DEBUG/bin/postgres --statistics
+
+# Download the debug symbols of the Debian package
+pg_row_lock_tracer -x /usr/lib/postgresql/17/bin/postgres --debuginfod-urls https://debuginfod.debian.net
 """
+
+# The function is called via the table access method and is never inlined
+PROBES = [
+    Probe(None, "heapam_tuple_lock", "heapam_tuple_lock"),
+    Probe(None, "heapam_tuple_lock", "heapam_tuple_lock_end", on_enter=False),
+]
 
 parser = argparse.ArgumentParser(
     description="",
@@ -70,6 +80,7 @@ parser.add_argument(
 )
 parser.add_argument("--statistics", action="store_true", help="print lock statistics")
 BPFHelper.add_buffer_size_argument(parser)
+debuginfod.add_argument(parser)
 
 
 @unique
@@ -149,6 +160,7 @@ class PGRowLockTracer:
         self.lost_events = None
         self.args = prog_args
         self.statistics = {}
+        self.probe_sites = ProbeSites(self.args.path, self.args.verbose)
 
         # Variables for lock timing
         self.last_lock_request_time = {}
@@ -241,6 +253,8 @@ class PGRowLockTracer:
         """
         Init the PostgreSQL lock tracer
         """
+        self.probe_sites.resolve_symbols_only(PROBES)
+
         enum_defines = BPFHelper.enum_to_defines(Events, "EVENT")
 
         bpf_program = BPFHelper.read_bpf_program("pg_row_lock_tracer.c")
@@ -269,21 +283,7 @@ class PGRowLockTracer:
         """
         Attach BPF probes
         """
-        BPFHelper.register_ebpf_probe(
-            self.args.path,
-            self.bpf_instance,
-            BPFHelper.symbol_regex("heapam_tuple_lock"),
-            "heapam_tuple_lock",
-            self.args.verbose,
-        )
-        BPFHelper.register_ebpf_probe(
-            self.args.path,
-            self.bpf_instance,
-            BPFHelper.symbol_regex("heapam_tuple_lock"),
-            "heapam_tuple_lock_end",
-            self.args.verbose,
-            False,
-        )
+        self.probe_sites.attach(self.bpf_instance, PROBES)
 
     def print_statistics(self):
         """
@@ -363,6 +363,7 @@ def main():
     Entry point for the BPF based PostgreSQL row lock tracer.
     """
     args = parser.parse_args()
+    debuginfod.set_urls(args.debuginfod_urls)
 
     pg_lock_tracer = PGRowLockTracer(args)
     pg_lock_tracer.init()

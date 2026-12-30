@@ -11,3 +11,5 @@ pytest
 ruff check src tests
 ruff format src tests
 ```
+
+The download of debug information with debuginfod is tested with a local server. These tests need `gcc` and `libdebuginfod` and are skipped if they are not installed.

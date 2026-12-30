@@ -17,7 +17,9 @@ information in three steps:
 
 1. find_debug_info() locates the debug information in the binary itself,
    in the build-id based path (/usr/lib/debug/.build-id/xx/yyyy.debug), or
-   in the file referenced by the .gnu_debuglink section.
+   in the file referenced by the .gnu_debuglink section. If it is not
+   installed, it is downloaded with debuginfod (see debuginfod.py), provided
+   that DEBUGINFOD_URLS is set.
 
 2. DwarfSiteResolver.find_sites() returns the copies of a function (the
    DW_TAG_subprogram for the out-of-line copy and DW_TAG_inlined_subroutine
@@ -115,6 +117,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from elftools.common.exceptions import ELFError
 from elftools.dwarf.callframe import FDE
 from elftools.dwarf.dwarf_expr import DWARFExprParser
 from elftools.dwarf.locationlists import (
@@ -124,6 +127,9 @@ from elftools.dwarf.locationlists import (
 )
 from elftools.dwarf.ranges import BaseAddressEntry as RangeBaseAddressEntry
 from elftools.elf.elffile import ELFFile
+
+# A relative import, so that the copies of this module are identical
+from .debuginfod import find_debug_file
 
 
 @dataclass(frozen=True)
@@ -300,10 +306,10 @@ def find_debug_info(binary):
     binary, or None if no debug information can be found.
 
     The debug information is searched in the binary itself, in the build-id
-    based path (e.g., installed by the -dbgsym packages), and in the file
-    referenced by the .gnu_debuglink section. Binaries of an architecture
-    that is not supported (see ARCHITECTURES) have no usable debug
-    information.
+    based path (e.g., installed by the -dbgsym packages), in the file
+    referenced by the .gnu_debuglink section, and on the debuginfod servers
+    (if DEBUGINFOD_URLS is set). Binaries of an architecture that is not
+    supported (see ARCHITECTURES) have no usable debug information.
     """
     elf = _open_elf(binary)
 
@@ -319,7 +325,29 @@ def find_debug_info(binary):
             if _usable_debug_info(debug_elf):
                 return debug_elf
 
+    for build_id in _build_ids(elf):
+        debug_elf = _download_debug_info(build_id)
+        if debug_elf and _usable_debug_info(debug_elf):
+            return debug_elf
+
     return None
+
+
+def _download_debug_info(build_id):
+    """
+    Download the debug file with debuginfod. A response that is not the
+    requested file (e.g., the login page of a proxy) is ignored.
+    """
+    path = find_debug_file(build_id)
+    if path is None:
+        return None
+
+    try:
+        elf = _open_elf(path)
+    except ELFError:
+        return None
+
+    return elf if build_id in _build_ids(elf) else None
 
 
 def _open_elf(path):
@@ -330,20 +358,33 @@ def _open_elf(path):
     These files contain parts of the debug information, such as the names
     of the functions.
     """
-    return ELFFile(open(path, "rb"), _supplementary_file_loader(path))
 
-
-def _supplementary_file_loader(path):
     def load(name):
-        return open(_supplementary_file(path, name), "rb")
+        _, build_id = _altlink(elf)
+        return open(_supplementary_file(path, name, build_id), "rb")
 
-    return load
+    elf = ELFFile(open(path, "rb"), load)  # noqa: SIM115
+    return elf
 
 
-def _supplementary_file(path, name):
+def _altlink(elf):
     """
-    The path of the supplementary debug file with the given name, which is
-    referenced by the debug file at path, or None if it does not exist
+    The name and the build-id (a hex string) of the supplementary debug file
+    referenced by the ELF file, or (None, None)
+    """
+    section = elf.get_section_by_name(".gnu_debugaltlink")
+    if section is None:
+        return None, None
+
+    name, _, build_id = section.data().partition(b"\x00")
+    return os.fsdecode(name), build_id.hex()
+
+
+def _supplementary_file(path, name, build_id):
+    """
+    The path of the supplementary debug file with the given name and
+    build-id, which is referenced by the debug file at path, or None if it
+    does not exist and is not provided by debuginfod
     """
     name = Path(name)
 
@@ -355,7 +396,12 @@ def _supplementary_file(path, name):
         if name.is_relative_to("/usr/lib/debug"):
             candidates.append(DEBUG_DIR / name.relative_to("/usr/lib/debug"))
 
-    return next((c for c in candidates if c.is_file()), None)
+    installed = next((c for c in candidates if c.is_file()), None)
+    if installed or not build_id:
+        return installed
+
+    elf = _download_debug_info(build_id)
+    return Path(elf.stream.name) if elf else None
 
 
 def _usable_debug_info(elf):
@@ -366,24 +412,34 @@ def _usable_debug_info(elf):
     if not elf.get_section_by_name(".debug_info"):
         return False
 
-    altlink = elf.get_section_by_name(".gnu_debugaltlink")
-    if altlink is None:
+    name, build_id = _altlink(elf)
+    if name is None:
         return True
 
-    name = os.fsdecode(altlink.data().split(b"\x00", 1)[0])
-    return _supplementary_file(elf.stream.name, name) is not None
+    return _supplementary_file(elf.stream.name, name, build_id) is not None
+
+
+def _build_ids(elf):
+    """
+    The build-id of the ELF file (as a list of hex strings, usually one)
+    """
+    section = elf.get_section_by_name(".note.gnu.build-id")
+    if section is None:
+        return []
+
+    return [
+        note["n_desc"]
+        for note in section.iter_notes()
+        if note["n_type"] == "NT_GNU_BUILD_ID"
+    ]
 
 
 def _debug_file_candidates(binary, elf):
     """
     Possible locations of the separate debug file of the binary
     """
-    build_id_section = elf.get_section_by_name(".note.gnu.build-id")
-    if build_id_section:
-        for note in build_id_section.iter_notes():
-            if note["n_type"] == "NT_GNU_BUILD_ID":
-                build_id = note["n_desc"]
-                yield DEBUG_DIR / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+    for build_id in _build_ids(elf):
+        yield DEBUG_DIR / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
 
     debuglink = elf.get_section_by_name(".gnu_debuglink")
     if debuglink:
